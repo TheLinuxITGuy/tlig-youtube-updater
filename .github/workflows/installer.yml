@@ -1,0 +1,76 @@
+name: Installer
+
+# Runs the real installer on each supported system.
+on:
+  push:
+    branches: [main]
+    paths: [install.sh, Makefile, Info.plist, Cargo.lock, .github/workflows/installer.yml]
+  pull_request:
+    paths: [install.sh, Makefile, Info.plist, Cargo.lock, .github/workflows/installer.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  YT_UPDATER_NO_LAUNCH: 1
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: shellcheck install.sh
+        if: runner.os == 'Linux'
+      - run: git checkout -B main
+      # The installer downloads this commit instead of what is on GitHub.
+      - run: git config --global url."file://$PWD".insteadOf https://github.com/TheLinuxITGuy/tlig-youtube-updater.git
+      - name: Install
+        run: cat install.sh | bash
+      - name: Update
+        run: cat install.sh | bash
+      - name: Check
+        run: |
+          if [ "$(uname -s)" = Darwin ]; then
+            app="$HOME/Applications/TLIG YouTube Updater.app"
+            plutil -lint "$app/Contents/Info.plist"
+            codesign --verify --strict "$app"
+            test -s "$app/Contents/Resources/tlig-yt-updater.icns"
+            test -x "$app/Contents/MacOS/tlig-yt-updater"
+          else
+            test -x ~/.local/bin/tlig-yt-updater
+            grep "^Exec=$HOME/.local/bin/" ~/.local/share/applications/tlig-yt-updater.desktop
+          fi
+
+  containers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: fedora:latest
+            prepare: dnf install -y sudo git-core curl
+          - image: archlinux:latest
+            prepare: pacman -Syu --noconfirm sudo git curl
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - run: ${{ matrix.prepare }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install as a normal user
+        run: |
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+          git config --system --add safe.directory '*'
+          git checkout -B main
+          git config --system url."file://$PWD".insteadOf https://github.com/TheLinuxITGuy/tlig-youtube-updater.git
+          cp install.sh /tmp/install.sh
+          sudo -iu tester env YT_UPDATER_NO_LAUNCH=1 bash -c 'cat /tmp/install.sh | bash'
+          test -x /home/tester/.local/bin/tlig-yt-updater

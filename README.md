@@ -50,38 +50,52 @@ The screenshots use sample data.
 
 ![The History page](screenshots/history.png)
 
+## Install
+
+Works on Linux (Arch, Debian, Ubuntu, Mint, Fedora, Silverblue) and macOS. Open a
+terminal, paste this and press Enter:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/tlig-youtube-updater/main/install.sh | bash
+```
+
+It downloads the app into `~/tlig-youtube-updater`, builds it and installs it for
+your user. It asks for your password only if build tools are missing. The first
+build takes a few minutes. After that, open **TLIG YouTube Updater** from your app menu.
+
+Then set up Google below, open **Settings**, choose **Choose file…** and pick the
+secret JSON. The first time you load your videos, your browser opens to sign in.
+
 ## Google setup (once)
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable **YouTube Data API v3**.
 2. On the OAuth consent screen, add your own account as a test user.
 3. Create an **OAuth client ID** of type **Desktop app** and download the JSON.
 
-## Build and run
+## Update or uninstall
 
-You need Rust 1.92 or newer.
+To update, run the install command again. To uninstall:
 
 ```bash
-git clone https://github.com/TheLinuxITGuy/tlig-youtube-updater
+make -C ~/tlig-youtube-updater uninstall
+```
+
+Uninstalling keeps your settings and backups.
+
+<details>
+<summary>Build it yourself</summary>
+
+You need git, a C compiler, make and Rust 1.92 or newer.
+
+```bash
+git clone https://github.com/TheLinuxITGuy/tlig-youtube-updater ~/tlig-youtube-updater
 ```
 
 ```bash
-cd tlig-youtube-updater
+make -C ~/tlig-youtube-updater install
 ```
 
-On Linux, install it into `~/.local`:
-
-```bash
-make install
-```
-
-Or run it directly, which also works on macOS:
-
-```bash
-cargo run --release
-```
-
-Then open **Settings**, choose **Choose file…** and pick the secret JSON.
-The first time you load your videos, your browser opens to sign in.
+</details>
 
 ## Good to know
 
