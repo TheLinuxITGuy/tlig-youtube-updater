@@ -12,6 +12,8 @@ use crate::theme::{Settings, Tint};
 /// Longest diff shown per side before it is folded.
 const DIFF_LINES: usize = 6;
 
+const CHANNEL_URL: &str = "https://www.youtube.com/@TheLinuxITGuy";
+
 impl App {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
         let p = self.palette;
@@ -708,7 +710,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        title(ui, &p, "Settings", "Google sign-in and colors.");
+        title(ui, &p, "Settings", "Google sign-in, colors and about.");
         card(ui, &p, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Google secret");
@@ -767,6 +769,30 @@ impl App {
                     0..=Settings::MAX_SATURATION,
                 ))
                 .labelled_by(label.id);
+            });
+        });
+        card(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo {
+                    let logo = ui
+                        .add(
+                            egui::Image::from_texture(logo)
+                                .fit_to_exact_size(vec2(56.0, 56.0))
+                                .corner_radius(28)
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(CHANNEL_URL);
+                    if logo.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(CHANNEL_URL));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.add_space(6.0);
+                    ui.strong("The Linux IT Guy");
+                    ui.hyperlink_to("Watch on YouTube: @TheLinuxITGuy", CHANNEL_URL);
+                });
             });
         });
     }
