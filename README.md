@@ -76,6 +76,12 @@ secret JSON. The first time you load your videos, your browser opens to sign in.
 
    ![The Clients page in Google Cloud, listing OAuth client IDs of type Desktop](screenshots/google-oauth.png)
 
+4. Add the JSON in the app's **Settings**, then load your videos. Your browser opens:
+   choose the account that owns your channel. If Google warns that the app isn't
+   verified, choose **Advanced** and continue. That is expected, because it is your own project.
+
+   ![Google's sign in page, asking you to choose an account](screenshots/google-sign-in.png)
+
 ## Update or uninstall
 
 To update, run the install command again. To uninstall:
