@@ -1,6 +1,8 @@
 # TLIG YouTube Updater
 
-[![CI](https://github.com/TheLinuxITGuy/tlig-youtube-updater/actions/workflows/ci.yml/badge.svg)](https://github.com/TheLinuxITGuy/tlig-youtube-updater/actions/workflows/ci.yml)
+
+![GitHub License](https://img.shields.io/github/license/TheLinuxITGuy/tlig-youtube-updater?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
+![GitHub last commit](https://img.shields.io/github/last-commit/TheLinuxITGuy/tlig-youtube-updater?style=for-the-badge&labelColor=%230B0E13&color=%234285F4)
 
 Bulk edit your YouTube video descriptions and your own comments from one desktop
 app. You see every change before it is written, and you can undo it afterwards.
