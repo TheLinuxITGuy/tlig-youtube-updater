@@ -74,6 +74,8 @@ secret JSON. The first time you load your videos, your browser opens to sign in.
 2. On the OAuth consent screen, add your own account as a test user.
 3. Create an **OAuth client ID** of type **Desktop app** and download the JSON.
 
+   ![The Clients page in Google Cloud, listing OAuth client IDs of type Desktop](screenshots/google-oauth.png)
+
 ## Update or uninstall
 
 To update, run the install command again. To uninstall:
