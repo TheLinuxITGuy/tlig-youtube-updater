@@ -61,7 +61,11 @@ have_packages() {
     shift
     case $system in
         arch) pacman -T "$@" >/dev/null 2>&1 ;;
-        debian) ! dpkg-query -W -f '${db:Status-Status}\n' "$@" 2>&1 | grep -qv '^installed$' ;;
+        debian)
+            local found
+            found=$(dpkg-query -W -f '${db:Status-Status}\n' "$@" 2>/dev/null | grep -cx installed) || true
+            ((found >= $#))
+            ;;
         fedora) rpm -q --whatprovides "$@" >/dev/null 2>&1 ;;
     esac
 }
