@@ -1,0 +1,76 @@
+/// What the window asks of the desktop: letting the user choose the secret file, in the desktop's
+/// own window for that.
+namespace tlig
+
+pub bundle BusHost = { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, Wire }
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const CHOOSE_TITLE: str = "Choose your Google secret"
+
+/// The hidden option that shows only the window for choosing. Talking to the desktop's message bus
+/// happens in a process of its own, because its connection can't be used by several threads.
+pub const CHOOSE_FLAG: str = "--choose-secret"
+
+/// Runs that process and waits for its answer, which is empty if the user chose nothing.
+pub fn choose_secret() -> str needs { std.sys.Process } fails { Failure } {
+    if std.os.target() is .MacOs {
+        // It fails when the user cancels, which is an answer too.
+        let script = "try\nPOSIX path of (choose file with prompt \"$CHOOSE_TITLE\" of type {\"json\", \"public.json\"})\nend try"
+        return run(["osascript", "-e", script])?.trim_matches("\n").clone()
+    }
+    run([program_path(), CHOOSE_FLAG])?.trim_matches("\n").clone()
+}
+
+/// Lets the user choose and returns the path, or an empty one if they chose nothing.
+pub fn choose_path(vars: Vars) -> str needs { BusHost } fails { Failure } {
+    try { choose_with_portal(vars)? } catch {
+        Failure { .. } | CallError.Stopped | CallError.Refused { .. } | CallError.Broken { .. } => choose_with_program(vars)?
+    }
+}
+
+fn choose_with_portal(vars: Vars) -> str needs { BusHost } fails { Failure, CallError } {
+    let bus = session_bus(vars)?
+    defer bus.close()
+    // The answer comes as a signal. Its sender and path are ours, so nothing else can match.
+    bus.watch("type='signal',sender='$PORTAL',interface='org.freedesktop.portal.Request',member='Response'")?
+    let filter = Value.Group([Value.Text("JSON"), Value.List([Value.Group([Value.Number(0), Value.Text("*.json")])])])
+    let request = bus.call(Method {
+        destination: PORTAL
+        path: PORTAL_PATH
+        interface: "org.freedesktop.portal.FileChooser"
+        member: "OpenFile"
+        sig: "ssa{sv}"
+        body: [Value.Text(""), Value.Text(CHOOSE_TITLE), options([("handle_token", "s", Value.Text("tlig_yt_updater")), ("filters", "a(sa(us))", Value.List([filter]))])]
+        timeout_ms: .Some(25_000)
+    }, .None)?
+    let handle = if request.is_empty() { "" } else { request[0].text() }
+    loop {
+        let m = bus.signal(.None)?
+        if m.path != handle || m.body.len() != 2 { continue }
+        if m.body[0].number() != 0 { return "" }
+        for (key, value) in m.body[1].entries() {
+            if key == "uris" { for uri in value.items() { if path_of(uri.text()) is .Some(path) { return path } } }
+        }
+        return ""
+    }
+}
+
+/// With a program, for desktops without a portal.
+fn choose_with_program(vars: Vars) -> str needs { BusHost } fails { Failure } {
+    let argv: Vec<str> = if vars.has_cmd("zenity") {
+        ["zenity", "--file-selection", "--title=$CHOOSE_TITLE", "--file-filter=JSON | *.json"]
+    } else if vars.has_cmd("kdialog") {
+        ["kdialog", "--title", CHOOSE_TITLE, "--getopenfilename", vars.home(), "JSON (*.json)"]
+    } else { fail Failure { message: "Install a desktop portal or zenity to choose a file, or type its path" } }
+    // These programs fail when the user cancels.
+    ((try run(argv)).ok() ?? "").trim_matches("\n").clone()
+}
+
+/// The path that a `file://` address stands for.
+pub fn path_of(uri: str) -> Option<str> {
+    let .Some(rest) = after(uri, "file://") else { return .None }
+    // There may be the name of this computer in between.
+    let .Some((_, path)) = cut(rest, "/") else { return .None }
+    .Some(unescaped("/$path"))
+}

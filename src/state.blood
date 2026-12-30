@@ -1,0 +1,338 @@
+/// Everything that the window shows, and what the buttons do to it. Whatever needs a file, the
+/// network or the desktop is put in `asks`, which `run.blood` takes care of.
+namespace tlig
+
+@derive(Copy, Eq, Show)
+pub enum Page { Videos, Edit, Review, Links, History, Settings }
+
+/// What the Review page is showing.
+@derive(Eq, Show)
+pub enum Source { Preview(Job), Queue, Undo }
+
+/// Changes that are being written.
+pub struct Run {
+    backup: Backup
+    /// The places in the list of what is written.
+    todo: Vec<u64>
+    written: Vec<Change> = []
+    handled: Vec<u64> = []
+}
+
+/// What the pointer holds: a scrollbar, a slider or a selection of text.
+@derive(Eq)
+pub struct Drag { what: str, from: f32 = 0.0, start: f32 = 0.0 }
+
+pub struct Tip { text: str, x: f32, y: f32, since: u64 = 0 }
+
+pub enum Msg {
+    Wake
+    Close
+    Resized { w: f32, h: f32 }
+    All(Vec<Msg>)
+    Open(Page)
+    Browse(str)
+    Stop
+    // Things that belong to the window.
+    Typed { field: str, text: str }
+    Edit { field: str, stroke: Stroke }
+    Focus { field: str, on: bool }
+    /// Gives the keyboard to a box.
+    Grab(ui.Id)
+    Paste(str)
+    Copy(str)
+    Dragging(Option<Drag>)
+    Scroll { pane: str, to: f32 }
+    Fold(str)
+    Tip(Option<Tip>)
+    Log(bool)
+    // Videos.
+    Load
+    Tick(str)
+    TickShown
+    OnlyShown
+    UntickAll
+    Protect(str)
+    // Edit.
+    Mode(Mode)
+    AddRule
+    RemoveRule(u64)
+    Comments
+    KeepChapters
+    PostMissing
+    UseTemplate(u64)
+    TemplateMenu(Option<(u64, f32, f32)>)
+    DeleteTemplate(u64)
+    SaveTemplate
+    Preview
+    // Review.
+    SelectAll(bool)
+    Select(u64)
+    Confirm(bool)
+    Apply
+    // Links.
+    CheckLinks
+    Fix(str)
+    // History.
+    Resume
+    Discard
+    Undo(str)
+    // Settings.
+    Choose
+    AddSecret
+    SignOut
+    Look(Look)
+}
+
+pub struct State {
+    vars: Vars = Vars {}
+    /// The folder with everything that is kept.
+    dir: str = ""
+    page: Page = .Settings
+    w: f32 = 1200.0
+    h: f32 = 800.0
+    now: u64 = 0
+
+    saved: Saved = Saved {}
+    on_disk: Saved = Saved {}
+    /// False when the settings file is damaged, so that it isn't overwritten.
+    can_save: bool = true
+    look: Look = Look {}
+    saved_look: Look = Look {}
+    system: Option<Palette> = .None
+    palette: Palette
+
+    videos: Vec<Video> = []
+    picked: Map<str, bool> = Map.new()
+    search: str = ""
+    from: str = ""
+    to: str = ""
+
+    items: Vec<Item> = []
+    /// The lines that differ, for each of the items.
+    diffs: Vec<(Vec<str>, Vec<str>)> = []
+    source: Source = .Undo
+    queue: Vec<Change> = []
+    backups: Vec<Backup> = []
+    run: Option<Run> = .None
+
+    links: Vec<Link> = []
+    template_name: str = ""
+    template_menu: Option<(u64, f32, f32)> = .None
+    secret_path: str = ""
+    has_secret: bool = false
+
+    /// What keeps the program busy.
+    busy: str = ""
+    progress: Option<(u64, u64)> = .None
+    confirm: bool = false
+    log: Vec<str> = []
+    log_open: bool = false
+    /// With round corners, and as a circle.
+    logo: Option<(ui.ImageId, ui.ImageId)> = .None
+
+    cursors: Map<str, Cursor> = Map.new()
+    focus: str = ""
+    grab: Option<ui.Id> = .None
+    /// Whether the page moves along with the caret. It stops when the user scrolls away.
+    follow: bool = false
+    scrolls: Map<str, f32> = Map.new()
+    unfolded: Vec<str> = []
+    drag: Option<Drag> = .None
+    tip: Option<Tip> = .None
+    asks: Vec<Msg> = []
+    closing: bool = false
+}
+
+pub fn State.new() -> State { State { palette: dark_palette() } }
+
+pub fn State.push_log(mut a: State, line: str) {
+    if a.log.len() == 2000 { let _ = a.log.try_remove(0) }
+    a.log.push(line.clone())
+}
+
+pub fn State.warn(mut a: State, line: str) { a.push_log("⚠ $line") }
+
+pub fn State.is_busy(a: State) -> bool { !a.busy.is_empty() }
+
+/// Why actions on the network are unavailable, if they are.
+pub fn State.blocked(a: State) -> str {
+    if !a.has_secret { "Add your Google secret in Settings first." } else if !a.can_save { "Your settings file is damaged. See the log." } else { a.busy.clone() }
+}
+
+pub fn State.is_protected(a: State, id: str) -> bool { a.saved.protected.contains(id.clone()) }
+pub fn State.is_picked(a: State, id: str) -> bool { a.picked.contains_str(id) }
+
+/// The ticked videos that aren't protected.
+pub fn State.targets(a: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in a.videos { if a.is_picked(v.id) && !a.is_protected(v.id) { out.push(v.id.clone()) } }
+    out
+}
+
+/// The places of the videos that the search and the dates let through.
+pub fn State.shown(a: State) -> Vec<u64> {
+    let needle = trimmed(a.search).lower()
+    let (from, to) = (a.from.trim(), a.to.trim())
+    let out: Vec<u64> = []
+    for i in 0..a.videos.len() {
+        let v = a.videos[i]
+        if !from.is_empty() && v.date < from { continue }
+        // "2026-03" includes every day in March.
+        if !to.is_empty() && v.date > to && !v.date.starts_with(to) { continue }
+        if needle.is_empty() || v.title.lower().contains(needle) { out.push(i) }
+    }
+    out
+}
+
+pub fn State.set_items(mut a: State, items: Vec<Item>, source: Source) {
+    a.diffs = items.map { i => changed_lines(i.change.before, i.change.after) }
+    a.items = items.clone()
+    a.source = source.clone()
+    a.scrolls.insert("review", 0.0)
+    a.unfolded = a.unfolded.filter { k => !k.starts_with("diff-") }
+}
+
+/// The changes that "Apply" would write.
+pub fn State.ready(a: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.items.len() {
+        let x = a.items[i]
+        if x.selected && !(x.status is .Done) && x.change.problem() is .None && !a.is_protected(x.change.video_id) { out.push(i) }
+    }
+    out
+}
+
+/// Whether the text to put in changed after the preview was made.
+pub fn State.is_stale(a: State) -> bool { if a.source is .Preview(job) { job != a.saved.job() } else { false } }
+
+/// Why there can't be a preview yet.
+pub fn State.no_preview(a: State) -> str {
+    let why = a.blocked()
+    if !why.is_empty() { return why }
+    if a.targets().is_empty() { return "Tick some videos first." }
+    if a.saved.job().is_empty() { "Type something to change." } else { "" }
+}
+
+fn State.untie_rules(mut a: State) {
+    // The rules have moved, so what is remembered about their texts belongs to others now.
+    let names = a.cursors.keys()
+    for k in names { if k.starts_with("rule-") { let _ = a.cursors.remove(k) } }
+}
+
+/// The text in a box with several lines.
+pub fn State.text(a: State, field: str) -> str {
+    let s = a.saved
+    match field {
+        "new_description" => s.new_description.clone()
+        "new_comment" => s.new_comment.clone()
+        "add_description" => s.add_description.clone()
+        "add_comment" => s.add_comment.clone()
+        _ => {
+            let (find, i) = rule_field(field)
+            if i >= s.rules.len() { "" } else if find { s.rules[i].find.clone() } else { s.rules[i].replace.clone() }
+        }
+    }
+}
+
+/// Which part of which rule a field is: `rule-0-find` or `rule-0-replace`.
+fn rule_field(field: str) -> (bool, u64) {
+    let parts = field.split("-")
+    if parts.len() != 3 { return (false, std.u64.MAX) }
+    (parts[2] == "find", parse_number(parts[1]) ?? std.u64.MAX)
+}
+
+pub fn State.set_text(mut a: State, field: str, text: str) {
+    match field {
+        "new_description" => a.saved.new_description = text.clone()
+        "new_comment" => a.saved.new_comment = text.clone()
+        "add_description" => a.saved.add_description = text.clone()
+        "add_comment" => a.saved.add_comment = text.clone()
+        _ => {
+            let (find, i) = rule_field(field)
+            if i < a.saved.rules.len() { if find { a.saved.rules[i].find = text.clone() } else { a.saved.rules[i].replace = text.clone() } }
+        }
+    }
+}
+
+pub fn State.update(mut a: State, m: Msg) {
+    match m {
+        .Wake => ()
+        .Close => a.closing = true
+        .Resized { w, h } => { a.w = w; a.h = h }
+        .All(list) => for x in list { a.update(x) }
+        .Open(p) => { a.page = p; a.tip = .None; a.focus = "" }
+        .Typed { field, text } => match field {
+            "search" => { a.search = text.clone(); a.scrolls.insert("videos", 0.0) }
+            "from" => { a.from = text.clone(); a.scrolls.insert("videos", 0.0) }
+            "to" => { a.to = text.clone(); a.scrolls.insert("videos", 0.0) }
+            "template" => a.template_name = text.clone()
+            _ => a.secret_path = text.clone()
+        }
+        .Edit { field, stroke } => a.stroke(field, stroke)
+        .Focus { field, on } => if on { a.focus = field.clone() } else if a.focus == field { a.focus = "" }
+        .Grab(id) => a.grab = .Some(id)
+        .Dragging(d) => a.drag = d.clone()
+        .Scroll { pane, to } => { a.scrolls.insert(pane.clone(), to); a.follow = false; a.tip = .None }
+        .Fold(k) => if a.unfolded.contains(k.clone()) { a.unfolded = a.unfolded.filter { x => x != k } } else { a.unfolded.push(k.clone()) }
+        .Tip(t) => {
+            a.tip = t.clone()
+            if a.tip is .Some(x) { a.tip = .Some(Tip { text: x.text.clone(), x: x.x, y: x.y, since: a.now }) }
+        }
+        .Log(on) => { a.log_open = on; a.scrolls.insert("log", 1.0e9) }
+
+        .Tick(id) => if a.is_picked(id) { let _ = a.picked.remove(id) } else { a.picked.insert(id.clone(), true) }
+        .TickShown => for i in a.shown() { a.picked.insert(a.videos[i].id.clone(), true) }
+        .OnlyShown => {
+            a.picked = Map.new()
+            for i in a.shown() { a.picked.insert(a.videos[i].id.clone(), true) }
+        }
+        .UntickAll => a.picked = Map.new()
+        .Protect(id) => if a.is_protected(id) { a.saved.protected = a.saved.protected.filter { x => x != id } } else { a.saved.protected.push(id.clone()) }
+
+        .Mode(mode) => { a.saved.mode = mode; a.scrolls.insert("edit", 0.0); a.focus = "" }
+        .AddRule => { a.saved.rules.push(Rule { find: "", replace: "" }) }
+        .RemoveRule(i) => { let _ = a.saved.rules.try_remove(i); a.untie_rules() }
+        .Comments => a.saved.comments = !a.saved.comments
+        .KeepChapters => a.saved.keep_chapters = !a.saved.keep_chapters
+        .PostMissing => a.saved.post_missing = !a.saved.post_missing
+        .UseTemplate(i) => {
+            let t = a.saved.templates[i].clone()
+            a.template_name = t.name.clone()
+            let start = if a.saved.mode is .ReplaceAll { "new" } else { "add" }
+            // As if it was typed, so that it can be undone.
+            a.replace_text("${start}_description", t.description)
+            a.replace_text("${start}_comment", t.comment)
+        }
+        .TemplateMenu(at) => { a.template_menu = at; a.tip = .None }
+        .DeleteTemplate(i) => { let _ = a.saved.templates.try_remove(i); a.template_menu = .None }
+        .SaveTemplate => {
+            let job = a.saved.job()
+            let t = Template { name: trimmed(a.template_name), description: job.description, comment: job.comment }
+            if t.name.is_empty() { return }
+            if a.saved.templates.find_index({ x => x.name == t.name }) is .Some(i) { a.saved.templates[i] = t } else { a.saved.templates.push(t) }
+        }
+
+        // The ones with a note must be ticked by hand.
+        .SelectAll(on) => if !a.is_busy() { for i in 0..a.items.len() { a.items[i].selected = on && a.items[i].note.is_empty() } }
+        .Select(i) => a.items[i].selected = !a.items[i].selected
+        .Confirm(on) => a.confirm = on
+
+        .Fix(url) => {
+            a.saved.mode = .FindReplace
+            // Added to your own rules rather than replacing them.
+            a.saved.rules = a.saved.rules.filter { r => !(r.find.is_empty() && r.replace.is_empty()) }
+            if !a.saved.rules.any({ r => r.find == url }) { let _ = try a.saved.rules.insert(0, Rule { find: url.clone(), replace: "" }) }
+            a.untie_rules()
+            a.scrolls.insert("edit", 0.0)
+            a.page = .Edit
+        }
+        .Resume => {
+            a.set_items(a.queue.map { c => Item { change: c.clone() } }, .Queue)
+            a.page = .Review
+        }
+        .Look(l) => { a.look = l; a.recolor() }
+        _ => a.asks.push(m.clone())
+    }
+}
+
+pub fn State.recolor(mut a: State) { a.palette = make_palette(a.look, a.system) }

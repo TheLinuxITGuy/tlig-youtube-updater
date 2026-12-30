@@ -55,43 +55,79 @@ detect_system() {
     echo unknown
 }
 
+# True when all of these packages are there already.
+have_packages() {
+    local system=$1
+    shift
+    case $system in
+        arch) pacman -T "$@" >/dev/null 2>&1 ;;
+        debian) ! dpkg-query -W -f '${db:Status-Status}\n' "$@" 2>&1 | grep -qv '^installed$' ;;
+        fedora) rpm -q --whatprovides "$@" >/dev/null 2>&1 ;;
+    esac
+}
+
 # Package managers get </dev/null so they can never read this script's
 # own text from the pipe when it is run as "curl ... | bash".
 install_build_tools() {
-    local system=$1 missing=() tool
-    if [[ $system == macos ]]; then
-        # The git and cc commands exist on every Mac but only work with these.
-        xcode-select -p >/dev/null 2>&1 && return
-        xcode-select --install >/dev/null 2>&1 || true
-        die "Apple's command line tools are needed. Finish the install window that just opened, then run this again."
-    fi
-    for tool in git gcc make curl; do
-        command -v "$tool" >/dev/null || missing+=("$tool")
-    done
-    if ((${#missing[@]} == 0)); then
+    local system=$1 pkgs=()
+    case $system in
+        macos)
+            [[ $(uname -m) == arm64 ]] ||
+                die "Blood, which this app is written in, has no compiler for Macs with an Intel processor."
+            # The git and cc commands exist on every Mac but only work with these.
+            xcode-select -p >/dev/null 2>&1 && return
+            xcode-select --install >/dev/null 2>&1 || true
+            die "Apple's command line tools are needed. Finish the install window that just opened, then run this again."
+            ;;
+        silverblue)
+            die "Fedora Silverblue and other image-based systems aren't supported, because the app is built from source against development files. You can install it inside a Toolbx container."
+            ;;
+        arch)
+            pkgs=(git base-devel clang lld wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig
+                vulkan-icd-loader curl unzip)
+            # Without any Vulkan driver the window can't be drawn; this one works on every computer.
+            compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null || pkgs+=(vulkan-swrast)
+            ;;
+        debian)
+            pkgs=(git build-essential libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev
+                libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers curl unzip)
+            ;;
+        fedora)
+            pkgs=(git gcc make clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel
+                harfbuzz-devel fontconfig-devel vulkan-loader mesa-vulkan-drivers curl unzip)
+            ;;
+        *) die "this distro isn't one the installer knows. The README lists the packages to install by hand." ;;
+    esac
+    if [[ $system == debian ]]; then
+        local version found=""
+        for version in 19 20 21 22; do
+            if have_packages debian "clang-$version" "lld-$version"; then found=$version; break; fi
+        done
+        if [[ -n $found ]] && have_packages debian "${pkgs[@]}"; then
+            echo "Already there."
+            return
+        fi
+    elif have_packages "$system" "${pkgs[@]}"; then
         echo "Already there."
         return
     fi
-    echo "Missing: ${missing[*]}"
-    [[ $system != unknown ]] ||
-        die "this distro isn't one the installer knows. Install ${missing[*]}, then run this again."
-    command -v sudo >/dev/null || die "sudo is needed to install ${missing[*]}."
+
+    command -v sudo >/dev/null || die "sudo is needed to install the build tools."
     echo "Your password stays hidden while you type it."
     case $system in
-        arch)
-            sudo pacman -S --needed --noconfirm git base-devel curl </dev/null
-            ;;
+        arch) sudo pacman -S --needed --noconfirm "${pkgs[@]}" </dev/null ;;
         debian)
             sudo apt-get update </dev/null
-            sudo apt-get install -y git build-essential curl </dev/null
+            if [[ -z $found ]]; then
+                for version in 19 20 21 22; do
+                    if apt-cache show "clang-$version" >/dev/null 2>&1; then found=$version; break; fi
+                done
+            fi
+            [[ -n $found ]] ||
+                die "Clang 19 or newer is needed, which this release doesn't have. Debian 12, Ubuntu 24.04, Mint 22 or newer will work."
+            sudo apt-get install -y "clang-$found" "lld-$found" "${pkgs[@]}" </dev/null
             ;;
-        fedora)
-            sudo dnf install -y git gcc make curl </dev/null
-            ;;
-        silverblue)
-            sudo rpm-ostree install -y --idempotent --apply-live "${missing[@]}" </dev/null ||
-                die "couldn't add ${missing[*]}. Reboot, then run this installer again."
-            ;;
+        fedora) sudo dnf install -y "${pkgs[@]}" </dev/null ;;
     esac
 }
 
@@ -112,36 +148,6 @@ get_source() {
     fi
 }
 
-# True when cargo is at least version $1 (for example 1.92).
-cargo_at_least() {
-    command -v cargo >/dev/null || return 1
-    cargo --version 2>/dev/null | awk -v want="$1" '
-        { split($2, have, "."); split(want, need, ".")
-          ok = have[1] > need[1] + 0 || (have[1] == need[1] && have[2] + 0 >= need[2] + 0) }
-        END { exit !ok }'
-}
-
-# Makes sure a new enough Rust is on PATH, using rustup when it is missing or
-# too old.
-ensure_rust() {
-    local want=$1
-    # shellcheck disable=SC1091
-    [[ -r $HOME/.cargo/env ]] && . "$HOME/.cargo/env"
-    cargo_at_least "$want" && return
-
-    if command -v rustup >/dev/null; then
-        rustup toolchain install stable --profile minimal </dev/null
-        # Leaves your own default toolchain as it is.
-        export RUSTUP_TOOLCHAIN=stable
-    else
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal
-        # shellcheck disable=SC1091
-        . "$HOME/.cargo/env"
-    fi
-    cargo_at_least "$want" || die "Rust $want or newer is needed, but cargo is still older."
-}
-
 launch() {
     # A copy that is already open keeps running the old version.
     if pgrep -x "$APP" >/dev/null 2>&1; then
@@ -156,7 +162,7 @@ launch() {
 main() {
     local dir=${YT_UPDATER_DIR:-$HOME/tlig-youtube-updater}
     local branch=${YT_UPDATER_BRANCH:-main}
-    local system want_rust
+    local system
 
     [[ $EUID -ne 0 ]] ||
         die "run this as your normal user, not as root or with sudo."
@@ -169,11 +175,7 @@ main() {
     step "Downloading into $dir"
     get_source "$dir" "$branch"
 
-    want_rust=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "$dir/Cargo.toml")
-    step "Checking for Rust ${want_rust:-}"
-    ensure_rust "${want_rust:-1.0}"
-
-    step "Building (the first build takes a few minutes)"
+    step "Building (the first build also downloads the Blood compiler, about 80 MB)"
     make -C "$dir" </dev/null
 
     step "Installing"

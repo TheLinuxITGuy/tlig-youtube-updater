@@ -1,3 +1,5 @@
+/build/
+/.toolchain/
 /target/
 # Never commit Google credentials or your own data.
 client_secret*.json

@@ -1,0 +1,99 @@
+namespace tlig
+
+fn video_with(description: str) -> Video {
+    Video { id: "v", title: "My {url} video", description: description.clone(), date: "2026-01-02" }
+}
+
+const CHAPTERS: str = "0:00 Intro\n1:05 Setup\n12:30 Done"
+
+test "replacing is safe to repeat" {
+    let r: [Rule; 1] = [Rule { find: "a.com", replace: "a.com/x" }]
+    let once = apply_rules("see a.com and a.com/x", r)
+    assert once == "see a.com/x and a.com/x"
+    assert apply_rules(once, r) == once
+}
+
+test "rules run in order and skip empty ones" {
+    let r: [Rule; 3] = [Rule { find: "one", replace: "two" }, Rule { find: "", replace: "x" }, Rule { find: "two", replace: "" }]
+    assert apply_rules("one two three", r) == "  three"
+}
+
+test "replace all keeps chapters and leaves empty boxes alone" {
+    let v = video_with("Old\n\n$CHAPTERS\n\nbye")
+    let job = Job { mode: .ReplaceAll, description: "New: {title} {url}", keep_chapters: true }
+    assert job.result(.Description, v.description, v) == "New: My {url} video https://youtu.be/v\n\n$CHAPTERS"
+    assert job.result(.Comment, "mine", v) == "mine"
+    let placed = Job { description: "A\n{chapters}\nB", ..job }
+    assert placed.result(.Description, v.description, v) == "A\n$CHAPTERS\nB"
+}
+
+test "an empty result never blanks a description" {
+    let v = video_with("no chapters here")
+    let job = Job { mode: .ReplaceAll, description: "{chapters}" }
+    assert job.result(.Description, v.description, v) == v.description
+    assert Change.new(.Description, "v", v, "a\r\nb", "a\nb\n") is .None
+}
+
+test "adding happens once" {
+    let v = video_with("body")
+    let job = Job { mode: .AddTop, description: "Sponsor" }
+    let top = job.result(.Description, "body", v)
+    assert top == "Sponsor\n\nbody"
+    assert job.result(.Description, top, v) == top
+    job.mode = .AddBottom
+    assert job.result(.Description, "body", v) == "body\n\nSponsor"
+    assert job.result(.Description, " \n", v) == "Sponsor"
+}
+
+test "finds chapters" {
+    assert chapters(CHAPTERS) == CHAPTERS
+    assert chapters("0:00 a\n1:00 b") == ""
+    let other = "▶ (0:00) Intro\nSetup - 1:05\n1:02:03: Done"
+    assert chapters("hi\n$other\n\nbye") == other
+    assert chapters("at 5:00 we\n6:00") == ""
+    // Windows line ends don't become part of the list.
+    assert chapters("0:00 a\r\n1:00 b\r\n2:00 c\r\n") == "0:00 a\n1:00 b\n2:00 c"
+}
+
+test "finds links" {
+    assert links("see (https://a.com/x). and http://b.com/w_(y), https:// no") == ["https://a.com/x", "http://b.com/w_(y)"]
+    assert links("<https://c.com>\"https://d.com/é\"|x:https://e.com!!") == ["https://c.com", "https://d.com/é", "https://e.com"]
+    assert links("").is_empty()
+}
+
+test "undo reverses each kind" {
+    let v = video_with("")
+    let .Some(posted) = Change.new(.NewComment, "c9", v, "", "hi") else { assert false; return }
+    let undo = posted.reversed()
+    assert undo.kind == Kind.DeleteComment && undo.id == "c9"
+    assert undo.reversed().id == "v"
+    let .Some(edit) = Change.new(.Description, "v", v, "a", "b") else { assert false; return }
+    assert edit.reversed().after == "a" && edit.reversed().before == "b"
+}
+
+test "problems are found before YouTube does" {
+    let c = Change { kind: .Description, id: "v", video_id: "v", title: "", before: "a", after: "<b>" }
+    assert c.problem() is .Some(_)
+    c.after = "x".repeat(5000)
+    assert c.problem() is .None
+    c.after = "é".repeat(2501)
+    assert c.problem() is .Some(_)
+    c.kind = .Comment
+    assert c.problem() is .None
+    c.after = " \n"
+    assert c.problem() is .Some(_)
+}
+
+test "only the lines that differ are shown" {
+    let (old, new) = changed_lines("a\nb\nc\nd", "a\nx\ny\nd")
+    assert old == ["b", "c"] && new == ["x", "y"]
+    let (gone, added) = changed_lines("a\na", "a\na\na")
+    assert gone.is_empty() && added == ["a"]
+}
+
+test "white space is trimmed in every script" {
+    assert trimmed("\u{A0} é x\u{3000}\n") == "é x"
+    assert trimmed_end(" a \t") == " a"
+    assert lines_of("a\r\nb\n\nc\n") == ["a", "b", "", "c"]
+    assert lines_of("").is_empty()
+}

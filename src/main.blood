@@ -1,0 +1,34 @@
+/// The program: reads the command line and starts what it asks for.
+namespace tlig
+
+const HELP: str = r"YouTube Updater: changes the descriptions and your own comments of many videos
+
+Usage: tlig-yt-updater [OPTION]
+
+  -h, --help             show this
+  -V, --version          show the version"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let vars = Vars.load()
+    if args.len() > 0 {
+        match args[0] {
+            "-h" | "--help" => { say(HELP); return 0 }
+            "-V" | "--version" => { say("$APP_ID $VERSION"); return 0 }
+            x if x == CHOOSE_FLAG => {}
+            _ => {
+                std.sys.Stdio.eprintln("$APP_ID: unknown option ${args[0]}\n\n$HELP")
+                return 2
+            }
+        }
+    }
+    provide { std.Unsafe } { provide { std.os.Libc, ui.WindowHost, Sock, std.tasks.PoolTasks } { provide { Wire.Live, Web.Live } {
+        // A browser that goes away in the middle of an answer must not end the program.
+        std.sys.Process.ignore_sigpipe()
+        if args.len() == 0 { window_main(vars); return 0 }
+        match (try choose_path(vars)) {
+            .Ok(path) => { say(path); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln(e.message); 1 }
+        }
+    } } }
+}

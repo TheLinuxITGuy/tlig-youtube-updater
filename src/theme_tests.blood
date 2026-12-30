@@ -1,0 +1,35 @@
+namespace tlig
+
+test "every tint can be read" {
+    for (tint, _name) in TINTS {
+        for saturation in 0u8..11 {
+            let p = make_palette(Look { tint, saturation }, .None)
+            for bg in [p.bg, p.card] {
+                assert contrast(p.text, bg) >= 7.0 && contrast(p.dim, bg) >= 4.5
+                assert contrast(p.accent, bg) >= 3.0 && contrast(p.good, bg) >= 3.0
+                assert contrast(p.warn, bg) >= 3.0 && contrast(p.bad, bg) >= 3.0
+            }
+            assert contrast(p.text, mix(p.bg, p.accent, 0.38)) >= 4.5
+        }
+    }
+}
+
+test "Omarchy colors" {
+    let theme = "mode = \"dark\"\naccent = \"#faa968\"\nbackground = \"#05182e\"\nforeground = \"#f6dcac\"\nred = \"#06192f\"\n"
+    let .Some(p) = omarchy_palette(theme) else { assert false; return }
+    assert p.dark && p.accent == rgb(0xfaa968)
+    // A theme color that can't be read is replaced.
+    assert p.bad == dark_palette().bad
+    assert omarchy_palette("") is .None
+    assert theme_color("a = \"#1af\"\n", "a") == .Some(rgb(0x11aaff))
+    assert theme_color("a = \"#11aaff80\"\n", "a") == .Some(rgb(0x11aaff))
+}
+
+test "the choice of colors survives" {
+    for (tint, _name) in TINTS {
+        let l = Look { tint, saturation: 3 }
+        assert Look.parse(l.text()) == l
+    }
+    assert Look.parse("") == Look {}
+    assert Look.parse("colors = Plaid\nsaturation = 99\n") == Look { tint: .System, saturation: 10 }
+}

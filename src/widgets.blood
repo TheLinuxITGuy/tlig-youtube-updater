@@ -1,0 +1,353 @@
+/// What pages are built from: text, buttons, boxes to type in, cards and pages that scroll.
+namespace tlig
+
+/// How high a button or a line to type in is.
+pub const LINE: f32 = 32.0
+const GAP: f32 = 8.0
+/// The room inside a card.
+const PAD: f32 = 16.0
+
+fn px(pt: f32) -> ui.Sizing { ui.Sizing.fixed(pt) }
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+/// Text as wide as it is.
+pub fn label_of(mut v: ui.View<Msg>, key: str, s: str, size: f32, color: ui.Color, face: u8) {
+    let style = v.style(ui.Style { color: .Some(color), font: font(size, face) })
+    v.text_box(key, if s.is_empty() { " " } else { s }, .Hug, .Hug, style)
+}
+
+pub fn words(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) { label_of(mut v, key, s, 15.0, color, BODY) }
+pub fn strong(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) { label_of(mut v, key, s, 15.0, color, BOLD) }
+
+/// Text that takes as many lines as it needs in the width there is.
+pub fn wrapped(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(color), font: font(15.0, BODY) })
+    v.text(key, s, style)
+}
+
+/// Draws one line of text on the box being built, in the middle of `at` from top to bottom. What
+/// doesn't fit is cut off with dots.
+pub fn draw_text(mut v: ui.View<Msg>, s: str, at: ui.Rect, size: f32, color: ui.Color, face: u8, align: ui.TextAlign) {
+    if s.is_empty() || at.w < 4.0 { return }
+    let h = std.f32.ceil(size * 1.35)
+    let _ = v.paint_text(s, ui.PaintText { at: ui.Rect { x: at.x, y: at.y + (at.h - h) / 2.0, w: at.w, h }, color, font: ui.Font.aligned(size, face, align) })
+}
+
+pub fn draw_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+/// One line in a box of this width, cut off with dots if it doesn't fit.
+pub fn one_line(mut v: ui.View<Msg>, key: str, s: str, w: f32, h: f32, size: f32, color: ui.Color, face: u8) {
+    v.stack(key, ui.Box { w: px(w), h: px(h) }) { mut v => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w, h }, size, color, face, .Left) }
+    v.describe_label(s)
+}
+
+/// A gap in a row or column.
+pub fn gap(mut v: ui.View<Msg>, key: str, size: f32) { v.spacer(key, px(size), px(size)) }
+
+pub fn separator(mut v: ui.View<Msg>, a: State, key: str) {
+    let style = v.style(ui.Style { bg: .Some(a.palette.line) })
+    v.rect(key, ui.Box { h: px(1.0), style })
+}
+
+fn dragged(a: State, what: str) -> bool { if a.drag is .Some(d) { d.what == what } else { false } }
+
+/// Shows `text` beside the pointer while it is over the box that was just built.
+pub fn tip(mut v: ui.View<Msg>, a: State, text: str) {
+    if text.is_empty() { return }
+    let shown = if a.tip is .Some(t) { t.text == text } else { false }
+    let t = text.clone()
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => match e.kind {
+        .Leave => .Send(.Tip(.None))
+        .Move => if shown { .Pass } else { .Send(.Tip(.Some(Tip { text: t.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))) }
+        _ => .Pass
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+pub struct Btn {
+    label: str
+    /// A symbol before or after the label.
+    before: str = ""
+    after: str = ""
+    tip: str = ""
+    enabled: bool = true
+    /// The one main action on a page.
+    primary: bool = false
+    /// For one of several choices: whether it is the one chosen.
+    chosen: Option<bool> = .None
+    /// Without a frame it is only text until the pointer is over it.
+    bare: bool = false
+    small: bool = false
+}
+
+pub fn press(mut v: ui.View<Msg>, a: State, key: str, b: Btn, msg: Msg) {
+    let p = a.palette
+    let chosen = b.chosen == .Some(true)
+    let rest = if b.primary { p.accent } else if chosen { mix(p.bg, p.accent, 0.38) } else if b.bare { ui.Color.clear() } else { mix(p.card, p.text, 0.09) }
+    let ink = if b.primary { p.bg } else { p.text }
+    let plain = ui.Style { radius: if b.primary { 8.0 } else { 6.0 }, bg: .Some(if b.enabled { rest } else { mix(p.bg, rest, 0.45) }), border_w: 1.0, border: .Some(ui.Color.clear()) }
+    let style = v.style(if b.enabled {
+        ui.Style {
+            hover_bg: .Some(if b.bare { mix(p.card, p.text, 0.1) } else { mix(rest, p.text, 0.1) })
+            pressed_bg: .Some(if b.bare { mix(p.card, p.text, 0.2) } else { mix(rest, p.text, 0.2) })
+            ..plain
+        }
+    } else { plain })
+    let shown = if b.enabled { ink } else { mix(p.bg, ink, 0.45) }
+    let size = if b.small { 13.5f32 } else { 15.0 }
+    let h = if b.primary { 36.0f32 } else if b.small { 24.0 } else { LINE }
+    let face = if b.primary { BOLD } else { BODY }
+    v.row(key, ui.Box { w: .Hug, h: px(h), min_w: if b.primary { 180.0 } else { 0.0 }, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(if b.bare { 6.0 } else if b.small { 9.0 } else { 14.0 }, 0.0), style }) { mut v =>
+        if !b.before.is_empty() { label_of(mut v, "before", b.before, size - 1.0, shown, SYMBOLS) }
+        label_of(mut v, "label", b.label, size, shown, face)
+        if !b.after.is_empty() { label_of(mut v, "after", b.after, size, shown, SYMBOLS) }
+    }
+    if b.enabled { v.on_click(msg.clone()) } else { v.describe(ui.DISABLED, "") }
+    if chosen { v.describe(ui.SELECTED, "") }
+    v.describe_label(b.label)
+    tip(mut v, a, b.tip)
+}
+
+pub fn button(mut v: ui.View<Msg>, a: State, label: str, enabled: bool, msg: Msg) { press(mut v, a, label, Btn { label: label.clone(), enabled }, msg) }
+pub fn small_button(mut v: ui.View<Msg>, a: State, label: str, msg: Msg) { press(mut v, a, label, Btn { label: label.clone(), small: true }, msg) }
+pub fn primary(mut v: ui.View<Msg>, a: State, key: str, label: str, enabled: bool, msg: Msg) { press(mut v, a, key, Btn { label: label.clone(), enabled, primary: true }, msg) }
+/// The main action that goes on to the next page.
+pub fn onward(mut v: ui.View<Msg>, a: State, key: str, label: str, enabled: bool, msg: Msg) {
+    press(mut v, a, key, Btn { label: label.clone(), after: I_ARROW_RIGHT, enabled, primary: true }, msg)
+}
+
+/// A line that opens and closes what is under it.
+pub fn fold(mut v: ui.View<Msg>, a: State, key: str, label: str) {
+    press(mut v, a, key, Btn { label: label.clone(), before: if a.unfolded.contains(key.clone()) { I_CARET_DOWN } else { I_CARET_RIGHT }, bare: true, small: true }, .Fold(key.clone()))
+}
+
+const MARK: f32 = 18.0
+
+/// A box to tick or, if it is `round`, one of a few choices.
+fn mark(mut v: ui.View<Msg>, a: State, key: str, label: str, on: bool, round: bool, enabled: bool, msg: Msg) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(if enabled { mix(p.bg, p.text, 0.08) } else { ui.Color.clear() }), border_w: 1.0, border: .Some(ui.Color.clear()) })
+    let back = v.style(ui.Style { corners: if round { .Circle } else { .Rounded }, radius: if round { MARK / 2.0 } else { 4.0 }, bg: .Some(if on && enabled { p.accent } else { p.deep() }), border_w: 1.0, border: .Some(if on && enabled { p.accent } else if enabled { p.dim } else { p.line }) })
+    v.row(key, ui.Box { w: .Hug, h: px(LINE - 4.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style }) { mut v =>
+        v.stack("mark", ui.Box { w: px(MARK), h: px(MARK), style: back }) { mut v =>
+            if on && round { draw_box(mut v, 6.0, 6.0, 6.0, 6.0, p.bg, 3.0) }
+            if on && !round { draw_text(mut v, I_CHECK, ui.Rect { x: 2.0, y: 0.0, w: 16.0, h: MARK }, 13.0, if enabled { p.bg } else { p.dim }, SYMBOLS, .Left) }
+        }
+        if !label.is_empty() { words(mut v, "label", label, if enabled { p.text } else { mix(p.bg, p.text, 0.45) }) }
+    }
+    if enabled { v.on_click(msg.clone()) } else { v.describe(ui.DISABLED, "") }
+    if round { v.describe_radio(on) } else { v.describe_switch(on) }
+    v.describe_label(if label.is_empty() { key } else { label })
+}
+
+pub fn check(mut v: ui.View<Msg>, a: State, key: str, label: str, on: bool, enabled: bool, msg: Msg) { mark(mut v, a, key, label, on, false, enabled, msg) }
+pub fn radio(mut v: ui.View<Msg>, a: State, label: str, on: bool, msg: Msg) { mark(mut v, a, label, label, on, true, true, msg) }
+
+fn pill_width(mut v: ui.View<Msg>, s: str) -> f32 { std.f32.ceil(v.measure_text(s, font(12.5, BODY))) + 18.0 }
+
+/// A word with a line around it.
+pub fn pill(mut v: ui.View<Msg>, s: str, c: ui.Color) {
+    let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(c) })
+    let w = pill_width(mut v, s)
+    v.stack("pill-$s", ui.Box { w: px(w), h: px(20.0), style }) { mut v => draw_text(mut v, s, ui.Rect { x: 9.0, y: 0.0, w: w - 9.0, h: 20.0 }, 12.5, c, BODY, .Left) }
+    v.describe_label(s)
+}
+
+/// Text that opens a web page. It is at most `w` wide.
+pub fn link(mut v: ui.View<Msg>, a: State, key: str, s: str, w: f32, url: str) {
+    let p = a.palette
+    let wide = std.f32.min(std.f32.ceil(v.measure_text(s, font(15.0, BODY))) + 1.0, w)
+    let style = v.style(ui.Style { radius: 3.0, hover_bg: .Some(mix(p.card, p.accent, 0.18)), bg: .Some(ui.Color.clear()) })
+    v.stack(key, ui.Box { w: px(wide), h: px(22.0), style }) { mut v => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w: wide, h: 22.0 }, 15.0, p.accent, BODY, .Left) }
+    v.on_click(.Browse(url.clone()))
+    v.describe_label(s)
+    tip(mut v, a, if url == s { "" } else { url })
+}
+
+/// A line to type in. `label` shows while it is empty.
+pub fn typing(mut v: ui.View<Msg>, a: State, field: str, label: str, value: str, w: f32) {
+    let p = a.palette
+    let deep = p.deep()
+    let style = v.style(ui.Style { radius: 4.0, bg: .Some(deep), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.dim), pressed_border: .Some(p.accent), color: .Some(if value.is_empty() { mix(deep, p.dim, 0.75) } else { p.text }), caret_ink: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0), font: font(15.0, BODY) })
+    let name = field.clone()
+    v.stack("$field-box", ui.Box { w: px(w), h: px(LINE) }) { mut v =>
+        v.field(field, label, value, ui.FieldSpec { w: px(w), h: px(LINE), font: .Some(font(15.0, BODY)), style }, { move s => Msg.Typed { field: name.clone(), text: move s } })
+    }
+}
+
+/// A handle to pull from left to right, for how colorful everything is.
+pub fn saturation(mut v: ui.View<Msg>, a: State) {
+    let p = a.palette
+    let w = 130.0f32
+    let look = a.look
+    let most = MOST_SATURATION.to_f32()
+    let held = dragged(a, "saturation")
+    v.row("saturation", ui.Box { w: .Hug, h: px(LINE), gap: 10.0, align: .Center }) { mut v =>
+        words(mut v, "name", "Saturation", p.text)
+        v.stack("track", ui.Box { w: px(w + 16.0), h: px(28.0) }) { mut v =>
+            let at = look.saturation.to_f32() / most * w
+            draw_box(mut v, 8.0, 12.0, w, 4.0, mix(p.card, p.text, 0.16), 2.0)
+            draw_box(mut v, 8.0, 12.0, at, 4.0, p.accent, 2.0)
+            draw_box(mut v, at, 6.0, 16.0, 16.0, p.text, 8.0)
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Key)) { move e =>
+            let to = std.f32.round(std.f32.clamp((e.x - 8.0) / w * most, 0.0, most)).to_u8()
+            let set = Msg.Look(Look { saturation: to, ..look })
+            match e.kind {
+                .Down { .. } => .Send(.All([.Dragging(.Some(Drag { what: "saturation" })), set]))
+                .Move => if held && to != look.saturation { .Send(set) } else { .Pass }
+                .Up { .. } => .Send(.Dragging(.None))
+                .Cancel => .Send(.Dragging(.None))
+                .Key { key, .. } => if key is .Left && look.saturation > 0 {
+                    .Send(.Look(Look { saturation: look.saturation - 1, ..look }))
+                } else if key is .Right && look.saturation < MOST_SATURATION {
+                    .Send(.Look(Look { saturation: look.saturation + 1, ..look }))
+                } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_label("Saturation")
+        label_of(mut v, "value", "${look.saturation}", 13.5, p.text, MONO)
+    }
+}
+
+pub fn spinner(mut v: ui.View<Msg>, a: State, key: str) {
+    let c = a.palette.accent
+    v.canvas(key, ui.Size { w: 18.0, h: 18.0 }) { mut g, t =>
+        let turn = (t.ns % 1000000000).to_f32() / 1000000000.0 * 6.2831855
+        g.arc(ui.canvas.Pt.new(9.0, 9.0), 7.0, turn, turn + 4.4, ui.canvas.StrokeStyle { width: 2.0, ink: c, caps: ui.CAP_ROUND })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+/// A frame around things that belong together.
+pub fn card(mut v: ui.View<Msg>, a: State, key: str, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let style = v.style(ui.Style { radius: 10.0, bg: .Some(a.palette.card), border_w: 1.0, border: .Some(a.palette.line) })
+    v.col(key, ui.Box { w: px(w), h: px(h), gap: GAP, pad: ui.Insets.all(PAD), style }) { mut v => body(mut v) }
+}
+
+/// Things beside each other, in a line of this height.
+pub fn beside(mut v: ui.View<Msg>, key: str, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { h: px(h), gap: 10.0, align: .Center }) { mut v => body(mut v) }
+}
+
+/// Which things fit beside each other in a line of `w`: the first and the end of each line.
+pub fn flow(widths: [f32], space: f32, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let first = 0u64
+    let x = 0.0f32
+    for i in 0..widths.len {
+        if i > first && x + widths[i] > w {
+            out.push((first, i))
+            first = i
+            x = 0.0
+        }
+        x += widths[i] + space
+    }
+    if first < widths.len { out.push((first, widths.len)) }
+    out
+}
+
+const BAR: f32 = 12.0
+/// How far one step of a mouse wheel goes.
+const NOTCH: f32 = 60.0
+
+/// How far down a page is that has `all` in a room of `h`. If `caret` is given, the line there is
+/// kept in sight.
+pub fn offset_of(a: State, key: str, h: f32, all: f32, caret: Option<f32>) -> f32 {
+    let most = std.f32.max(all - h, 0.0)
+    let at = std.f32.clamp(a.scrolls.get_cloned_str(key) ?? 0.0, 0.0, most)
+    if a.follow && caret is .Some(c) {
+        if c - 8.0 < at { at = c - 8.0 }
+        if c + EDIT_LINE + 8.0 > at + h { at = c + EDIT_LINE + 8.0 - h }
+    }
+    // Whole points keep the text sharp.
+    std.f32.round(std.f32.clamp(at, 0.0, most))
+}
+
+/// Moves a page. At the end of the log it stays at the end.
+fn scrolled(pane: str, most: f32, to: f32) -> Msg {
+    .Scroll { pane: pane.clone(), to: if pane == "log" && to >= most - 1.0 { 1.0e9 } else { std.f32.clamp(to, 0.0, most) } }
+}
+
+/// Rows below each other that scroll. Only the ones in sight are built. `heights` says how high
+/// each is, with the room under it. The last `BAR` points of `w` are for the scrollbar.
+pub fn pane(mut v: ui.View<Msg>, a: State, key: str, w: f32, h: f32, heights: Vec<f32>, caret: Option<f32>, row: (mut ui.View<Msg>, u64, f32) -> ()) {
+    let all = 0.0f32
+    for x in heights { all += x }
+    let at = offset_of(a, key, h, all, caret)
+    let most = std.f32.max(all - h, 0.0)
+    let (first, top) = (0u64, 0.0f32)
+    while first < heights.len() && top + heights[first] <= at { top += heights[first]; first += 1 }
+    let (end, bottom) = (first, top)
+    while end < heights.len() && bottom < at + h { bottom += heights[end]; end += 1 }
+    let p = a.palette
+    let what = "bar:$key"
+    let held = dragged(a, what)
+    let name = key.clone()
+    v.row(key, ui.Box { w: px(w), h: px(h) }) { mut v =>
+        v.list("rows", ui.Box { w: px(w - BAR), h: px(h) }, ui.ListAt { first, end, anchor: first, top: top - at, sticky: .None, count: heights.len() }) { mut v =>
+            for i in first..end { v.stack_ix(i, ui.Box { w: px(w - BAR), h: px(heights[i]) }) { mut v => row(mut v, i, at) } }
+        }
+        if most > 0.0 {
+            let thumb = std.f32.max(h * h / all, 28.0)
+            let y = (h - thumb) * at / most
+            v.stack("bar", ui.Box { w: px(BAR), h: px(h) }) { mut v => draw_box(mut v, 4.0, y, 8.0, thumb, mix(p.bg, p.text, if held { 0.5 } else { 0.26 }), 4.0) }
+            let start = if a.drag is .Some(d) { (d.from, d.start) } else { (0.0f32, 0.0f32) }
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e => match e.kind {
+                .Down { .. } => {
+                    // A click beside the handle takes it there.
+                    let from = if e.y >= y && e.y <= y + thumb { at } else { std.f32.clamp((e.y - thumb / 2.0) / (h - thumb), 0.0, 1.0) * most }
+                    .Send(.All([.Dragging(.Some(Drag { what: what.clone(), from: e.y, start: from })), scrolled(name, most, from)]))
+                }
+                .Move => if held { .Send(scrolled(name, most, start.1 + (e.y - start.0) / (h - thumb) * most)) } else { .Pass }
+                .Up { .. } => .Send(.Dragging(.None))
+                .Cancel => .Send(.Dragging(.None))
+                _ => .Pass
+            } }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind {
+        .Wheel { dy, precise, .. } => if most == 0.0 || dy == 0.0 { .Pass } else { .Send(scrolled(name, most, at + dy * (if precise { 1.0 } else { NOTCH }))) }
+        _ => .Pass
+    } }
+}
+
+/// A box somewhere over everything else.
+fn floating(mut v: ui.View<Msg>, key: str, x: f32, y: f32, blocks: bool, body: (mut ui.View<Msg>) -> ()) {
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.f32.max(x, 0.0), top: std.f32.max(y, 0.0), right: 0.0, bottom: 0.0 } })
+    // Only the box itself takes clicks, not the room to its left and above it.
+    let held = v.style(ui.Style { overlay: true, blocks_input: blocks })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug, style: place }) { mut v =>
+        v.stack("hold", ui.Box { w: .Hug, h: .Hug, style: held }) { mut v => body(mut v) }
+    }
+}
+
+/// Covers the window, so a click beside a menu or question doesn't reach what is below. Keys that
+/// belong to the window are off meanwhile, so Escape is bound here.
+fn cover(mut v: ui.View<Msg>, key: str, w: f32, h: f32, dark: f32, msg: Msg) {
+    let style = v.style(ui.Style { overlay: true, bg: .Some(rgb(0).with_alpha(dark)) })
+    v.stack(key, ui.Box { w: px(w), h: px(h), style }) { mut v =>
+        v.key(.Escape, ui.Mods {}, msg.clone())
+        v.spacer("fill", .Fill, .Fill)
+    }
+    v.on_click(msg.clone())
+    v.on_right_click(msg.clone())
+}
+
+/// The frame of a menu or a question.
+fn popup(mut v: ui.View<Msg>, a: State, w: f32, h: ui.Sizing, pad: f32, body: (mut ui.View<Msg>) -> ()) {
+    let p = a.palette
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
+    v.col("popup", ui.Box { w: px(w), h, gap: GAP, pad: ui.Insets.all(pad), style }) { mut v => body(mut v) }
+}

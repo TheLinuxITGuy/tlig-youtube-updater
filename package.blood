@@ -1,0 +1,14 @@
+/// TLIG YouTube Updater: bulk edit video descriptions and your own comments.
+Package {
+    name: "tlig-yt-updater"
+    version: "0.2.0"
+    toolchain: "0.0.26"
+    src: "src"
+    entry: "tlig.main"
+    ffi: Ffi { symbols: ["recvmsg", "calloc", "free"] }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

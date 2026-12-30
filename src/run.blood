@@ -1,0 +1,203 @@
+/// What the buttons do to files, YouTube and the desktop, and what comes back from the threads.
+namespace tlig
+
+/// Everything known before the window opens.
+pub fn State.load(vars: Vars) -> State needs { std.sys.Fs } {
+    let a = State.new()
+    a.vars = vars.clone()
+    a.dir = vars.config()
+    a.look = Look.load(a.dir)
+    a.saved_look = a.look
+    a.system = omarchy_palette(omarchy_theme(vars))
+    a.recolor()
+    match (try Saved.load(a.dir)) {
+        .Ok(s) => a.saved = s.clone()
+        .Err(e) => {
+            a.can_save = false
+            a.warn("${e.message}. Fix or delete it, then restart.")
+        }
+    }
+    a.on_disk = a.saved.clone()
+    match (try load_queue(a.dir)) { .Ok(q) => a.queue = q.clone(), .Err(e) => a.warn(e.message) }
+    a.backups = backups(a.dir)
+    a.has_secret = has_secret(a.dir)
+    a.page = if a.has_secret { .Videos } else { .Settings }
+    a
+}
+
+/// Hands work to a thread, which the window starts for everything in `todo`.
+fn State.start(mut a: State, d: Desk, label: str, w: Work) {
+    a.busy = label.clone()
+    a.progress = .None
+    d.set_stop(false)
+    std.sync.Shared.with_mutex(d.todo, { mut v => v.push(w.clone()) })
+}
+
+/// Does what `update` left to be done. What belongs to the window itself comes back.
+pub fn State.act(mut a: State, d: Desk, m: Msg) -> bool needs { Host } {
+    match m {
+        .Stop => d.set_stop(true)
+        .Browse(url) => if !open_page(url) { a.warn("Could not open $url") }
+        .Load => if a.blocked().is_empty() { a.start(d, "Loading your videos…", .Load) }
+        .Preview => if a.no_preview().is_empty() {
+            let job = a.saved.job()
+            let ids = a.targets()
+            a.set_items([], .Preview(job.clone()))
+            a.page = .Review
+            a.start(d, "Building the preview…", .Preview { job, ids })
+        }
+        .Apply => {
+            a.confirm = false
+            if a.is_stale() || !a.blocked().is_empty() { return true }
+            match (try a.begin_run(now_millis())) {
+                .Ok(list) => a.start(d, "Writing to YouTube…", .Write(list.clone()))
+                .Err(e) => a.warn("Nothing changed: ${e.message}")
+            }
+        }
+        .CheckLinks => if !a.is_busy() {
+            let ids = a.targets()
+            a.links = []
+            a.start(d, "Checking links…", .CheckLinks(find_links(a.videos.filter { v => ids.contains(v.id.clone()) })))
+        }
+        .Discard => {
+            a.queue = []
+            a.report(try save_queue(a.dir, a.queue))
+        }
+        .Undo(path) => match (try load_changes(path)) {
+            .Ok(list) => {
+                a.set_items(list.map { c => Item { change: c.reversed() } }, .Undo)
+                a.page = .Review
+            }
+            .Err(e) => a.warn(e.message)
+        }
+        .Choose => std.sync.Shared.with_mutex(d.todo, { mut v => v.push(.Choose) })
+        .AddSecret => { let path = trimmed(a.secret_path); a.add_secret(path) }
+        .SignOut => {
+            a.leave()
+            a.push_log("Signed out.")
+        }
+        _ => return false
+    }
+    true
+}
+
+fn State.report(mut a: State, r: Result<(), Failure>) { if r is .Err(e) { a.warn(e.message) } }
+
+fn State.add_secret(mut a: State, path: str) needs { std.sys.Fs } {
+    if a.is_busy() { a.warn("Wait for the current task, then add the secret."); return }
+    if (try import_secret(a.vars, path)) is .Err(e) { a.warn(e.message); return }
+    a.has_secret = true
+    a.secret_path = ""
+    a.leave()
+    a.push_log("Secret added.")
+    a.page = .Videos
+}
+
+/// Forgets the login and what belongs to it.
+fn State.leave(mut a: State) needs { std.sys.Fs } {
+    a.report(try sign_out(a.dir))
+    a.videos = []
+    a.picked = Map.new()
+    a.links = []
+    a.set_items([], .Undo)
+}
+
+// ---------------------------------------------------------------------------
+// A run
+// ---------------------------------------------------------------------------
+
+/// Saves the queue and the backup before anything is written. Returns what to write.
+pub fn State.begin_run(mut a: State, millis: u64) -> Vec<(u64, Change)> needs { std.sys.Fs } fails { Failure } {
+    let todo = a.ready()
+    let list = todo.map { i => (i, a.items[i].change.clone()) }
+    // The queue goes first, so nothing is lost if the program closes halfway.
+    let queue = a.queue.clone()
+    for (_, c) in list {
+        queue = queue.filter { q => !q.is_same_place(c) }
+        queue.push(c.clone())
+    }
+    let backup = Backup.new(a.dir, millis)
+    save_changes(backup.path, list.map { x => x.1.clone() })?
+    save_queue(a.dir, queue)?
+    a.queue = queue
+    a.run = .Some(Run { backup, todo })
+    list
+}
+
+/// One change was written, or not.
+pub fn State.written(mut a: State, i: u64, result: Result<Option<str>, str>) needs { std.sys.Fs } {
+    let change = a.items[i].change.clone()
+    // Done or refused, it leaves the queue. The ones worth trying again stay.
+    let stays = if result is .Err(e) { !(verdict(e) is .Refused) } else { false }
+    if !stays { a.queue = a.queue.filter { q => !q.is_same_place(change) } }
+    if result is .Ok(new) {
+        let id = if new is .Some(x) { x.clone() } else { change.id.clone() }
+        if change.kind is .Description { if a.videos.find_index({ v => v.id == change.video_id }) is .Some(k) { a.videos[k].description = change.after.clone() } }
+        a.items[i].status = .Done
+        a.push_log("✔ ${change.title}")
+        a.note_written(i, .Some(Change { id, ..change.clone() }))
+    } else if result is .Err(e) {
+        a.push_log("✖ ${change.title}: $e")
+        a.items[i].status = .Failed(e.clone())
+        a.note_written(i, .None)
+    }
+    a.report(try save_queue(a.dir, a.queue))
+    a.save_backup()
+}
+
+fn State.note_written(mut a: State, i: u64, done: Option<Change>) {
+    let .Some(r) = std.mem.take(mut a.run) else { return }
+    r.handled.push(i)
+    if done is .Some(c) { r.written.push(c.clone()) }
+    a.run = .Some(r)
+}
+
+/// The backup lists what was written, which is what undo needs.
+fn State.save_backup(mut a: State) needs { std.sys.Fs } {
+    let .Some(r) = a.run else { return }
+    let list = r.written.clone()
+    let path = r.backup.path.clone()
+    // Until a change is handled its old text stays, in case the program closes.
+    for i in r.todo { if !r.handled.contains(i) && !(a.items[i].change.kind is .NewComment) { list.push(a.items[i].change.clone()) } }
+    a.report(try save_changes(path, list))
+}
+
+pub fn State.finish_run(mut a: State) needs { std.sys.Fs } {
+    let .Some(r) = std.mem.take(mut a.run) else { return }
+    if r.written.is_empty() {
+        if (try discard(r.backup.path)) is .Err(e) { a.warn(Failure.io("Could not remove the empty backup", e).message) }
+    } else { a.report(try save_changes(r.backup.path, r.written)) }
+    a.backups = backups(a.dir)
+}
+
+/// Takes in what a thread said.
+pub fn State.hear(mut a: State, e: Event) needs { std.sys.Fs } {
+    match e {
+        .Log(line) => a.push_log(line)
+        // Nothing starts ticked, and loading again keeps what was.
+        .Videos(list) => a.videos = list.clone()
+        .Progress { done, total } => a.progress = .Some((done, total))
+        .Secret(path) => a.add_secret(path)
+        .Preview(items) => { let source = a.source.clone(); a.set_items(items, source) }
+        .Written { item, result } => a.written(item, result)
+        .Links(list) => { a.links = list.clone(); a.scrolls.insert("links", 0.0) }
+        .Finished => {
+            a.busy = ""
+            a.progress = .None
+            a.finish_run()
+        }
+    }
+}
+
+/// Saves settings that changed, once the pointer let go.
+pub fn State.save_settings(mut a: State) needs { std.sys.Fs } {
+    if a.drag is .Some(_) { return }
+    if a.can_save && a.saved != a.on_disk {
+        a.on_disk = a.saved.clone()
+        a.report(try a.saved.save(a.dir))
+    }
+    if a.look != a.saved_look {
+        a.saved_look = a.look
+        a.report(try a.look.save(a.dir))
+    }
+}

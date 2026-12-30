@@ -1,0 +1,8 @@
+namespace tlig
+
+test "the version is the same everywhere" {
+    provide { std.sys.SystemFs } {
+        assert (read("package.blood") ?? "").contains("version: \"$VERSION\"")
+        assert (read("Info.plist") ?? "").contains("<string>$VERSION</string>")
+    }
+}
