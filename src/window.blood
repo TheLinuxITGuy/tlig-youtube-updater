@@ -1,0 +1,147 @@
+/// The window and what goes on behind it. Its own thread never waits for anything: whatever takes
+/// a while runs on another thread and leaves its result in a list.
+namespace tlig
+
+const WINDOW_W: f32 = 1200.0
+const WINDOW_H: f32 = 800.0
+
+/// Everything that a part of the program may use.
+pub bundle Whole = { WorkHost, ui.WindowHost }
+
+/// Where our fonts and logo are.
+fn share_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = parent(program_path()) ?? "/"
+    for d in ["$dir/../share/$APP_ID", "$dir/../Resources", "$dir/../assets", "assets"] {
+        if is_file("$d/fonts/Barlow-Regular.ttf") { return d.clone() }
+    }
+    "/usr/share/$APP_ID"
+}
+
+/// Opens the window and stays until it is closed.
+pub fn window_main(vars: Vars) needs { Whole } {
+    let a = State.load(vars)
+    let d = Desk.new(vars)
+    show_window(mut a, d)
+    d.release()
+}
+
+fn show_window(mut a: State, d: Desk) needs { Whole } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let share = share_dir()
+    for (face, file, fallback) in FACES {
+        let path = "$share/fonts/$file"
+        r.font(face, if is_file(path) { path } else { fallback })
+    }
+    let first = true
+    let theme_at = 0u64
+    let theme = omarchy_theme(a.vars)
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let going = r.next(
+                mut a,
+                { s, mut shell =>
+                    // Wayland takes the window's application id from this title, and that has to
+                    // match the name of the .desktop file.
+                    shell.window_with(ui.app.MAIN, APP_ID, ui.app.WindowSpec {
+                        kind: .Standard { initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }, min: .Some(ui.Size { w: 920.0, h: 600.0 }) }
+                        theme: if s.palette.dark { .Dark } else { .Light }
+                        capacity: 4096
+                    })
+                    shell.on_close(.Close)
+                    shell.on_change({ i => Msg.Resized { w: i.w, h: i.h } })
+                    shell.every("tick", std.time.millis(if s.is_busy() || (s.tip is .Some(_) && !s.shows_tip()) { 100 } else { 500 }), .Wake)
+                },
+                { _id, s, mut v => draw(s, mut v) },
+                { mut s, move msg, mut cmds =>
+                    s.update(msg)
+                    if std.mem.take(mut s.grab) is .Some(id) { cmds.focus(id) }
+                },
+            )
+            if !going || a.closing { break }
+            // Threads that are done.
+            let i = 0u64
+            while i < jobs.len() {
+                if std.tasks.Task.is_finished(jobs[i]) { if jobs.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) } } else { i += 1 }
+            }
+            if r.has_open_error(ui.app.MAIN) {
+                std.sys.Stdio.eprintln("The window could not be opened. $APP_NAME needs Wayland or X11 and a Vulkan driver.")
+                std.sys.Process.exit(1)
+                break
+            }
+            if first {
+                first = false
+                let logo = read_logo("$share/logo.png")
+                let _ = r.with_window(ui.app.MAIN) { mut w =>
+                    let _ = w.set_title(APP_NAME)
+                    if logo is .Some((rgba, lw, lh)) { a.logo = .Some((w.upload_image(rounded(rgba, lw, lh, 0.23), lw, lh), w.upload_image(rounded(rgba, lw, lh, 0.5), lw, lh))) }
+                }
+            }
+            a.now = std.sys.Clock.now()
+            for e in d.news() { a.hear(e.clone()) }
+            if a.now - theme_at > 2000000000 {
+                theme_at = a.now
+                let t = omarchy_theme(a.vars)
+                if t != theme {
+                    theme = t
+                    a.system = omarchy_palette(theme)
+                    a.recolor()
+                }
+            }
+            let asks = std.mem.take(mut a.asks)
+            for x in asks {
+                match x {
+                    .Copy(text) => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.clipboard_write(text) } } }
+                    .Paste(field) => {
+                        let _ = r.with_window(ui.app.MAIN) { mut w => if w.clipboard_read() is .Some(t) { a.stroke(field, .Insert(t.clone())) } }
+                    }
+                    _ => { let _ = a.act(d, x) }
+                }
+            }
+            let waiting = std.sync.Shared.with_mutex(d.todo, { mut v => v.len() })
+            for _i in 0..waiting { jobs.push_linear(fork { work(d) }) }
+            a.save_settings()
+            r.invalidate(ui.app.MAIN)
+        }
+        a.drag = .None
+        a.save_settings()
+        // A thread may still wait for something that never comes, such as the browser.
+        std.sys.Process.exit(0)
+        std.Vec.drain_with(move jobs) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// The colors of the logo, with its width and height.
+fn read_logo(path: str) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    match (try image.decode(bytes, image.Caps { max_pixels: 1 << 20 })) {
+        .Ok(p) => .Some((p.pixels.clone(), p.w.to_u64(), p.h.to_u64()))
+        .Err(_) => .None
+    }
+}
+
+/// Cuts the corners of a picture off. `part` is how much of its width they are; half makes a circle.
+fn rounded(rgba: [u8], w: u64, h: u64, part: f32) -> Vec<u8> {
+    let out = rgba.to_vec()
+    let r = w.to_f32() * part
+    for y in 0..h {
+        for x in 0..w {
+            // How far this pixel is from where the nearest corner starts to bend.
+            let dx = std.f32.max(std.f32.abs(x.to_f32() + 0.5 - w.to_f32() / 2.0) - (w.to_f32() / 2.0 - r), 0.0)
+            let dy = std.f32.max(std.f32.abs(y.to_f32() + 0.5 - h.to_f32() / 2.0) - (h.to_f32() / 2.0 - r), 0.0)
+            let inside = std.f32.clamp(r - std.f32.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            let i = (y * w + x) * 4 + 3
+            out[i] = std.f32.round(out[i].to_f32() * inside).to_u8()
+        }
+    }
+    out
+}
+
+test "corners are cut off" {
+    let white: Vec<u8> = Vec.filled(20 * 20 * 4, 255)
+    let circle = rounded(white, 20, 20, 0.5)
+    assert circle[3] == 0
+    assert circle[(10 * 20 + 10) * 4 + 3] == 255
+    assert circle[10 * 4 + 3] > 200
+}

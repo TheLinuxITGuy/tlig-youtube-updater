@@ -6,7 +6,7 @@
 
 Bulk edit your YouTube video descriptions and your own comments from one desktop
 app. You see every change before it is written, and you can undo it afterwards.
-Built in Rust with egui.
+Built in [Blood](https://github.com/anomalyco/blood).
 
 ![The Videos page, with videos ticked for editing](screenshots/videos.png)
 
@@ -54,8 +54,8 @@ The screenshots use sample data.
 
 ## Install
 
-Works on Linux (Arch, Debian, Ubuntu, Mint, Fedora, Silverblue) and macOS. Open a
-terminal, paste this and press Enter:
+Works on Linux (Arch, Omarchy, Debian 12, Ubuntu 24.04, Mint 22, Fedora, or newer) and on
+Macs with Apple silicon. Open a terminal, paste this and press Enter:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/tlig-youtube-updater/main/install.sh | bash
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/TheLinuxITGuy/tlig-youtube-updater/
 
 It downloads the app into `~/tlig-youtube-updater`, builds it and installs it for
 your user. It asks for your password only if build tools are missing. The first
-build takes a few minutes. After that, open **TLIG YouTube Updater** from your app menu.
+build also downloads the Blood compiler, about 80 MB, into that folder. After that, open **TLIG YouTube Updater** from your app menu.
 
 Then set up Google below, open **Settings**, choose **Choose file…** and pick the
 secret JSON. The first time you load your videos, your browser opens to sign in.
@@ -95,7 +95,28 @@ Uninstalling keeps your settings and backups.
 <details>
 <summary>Build it yourself</summary>
 
-You need git, a C compiler, make and Rust 1.92 or newer.
+On a Mac you only need Apple's command line tools (`xcode-select --install`). On Linux,
+install these first.
+
+**Arch** (also Omarchy). Add `vulkan-swrast` if your computer has no Vulkan driver.
+
+```bash
+sudo pacman -S --needed git base-devel clang lld wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig vulkan-icd-loader curl unzip
+```
+
+**Debian 12, Ubuntu 24.04, Mint 22 or newer**
+
+```bash
+sudo apt update && sudo apt install -y git build-essential clang-19 lld-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers curl unzip
+```
+
+**Fedora**
+
+```bash
+sudo dnf install -y git gcc make clang lld wayland-devel libxkbcommon-devel libxcb-devel freetype-devel harfbuzz-devel fontconfig-devel vulkan-loader mesa-vulkan-drivers curl unzip
+```
+
+Then download, build and install it:
 
 ```bash
 git clone https://github.com/TheLinuxITGuy/tlig-youtube-updater ~/tlig-youtube-updater
@@ -104,6 +125,9 @@ git clone https://github.com/TheLinuxITGuy/tlig-youtube-updater ~/tlig-youtube-u
 ```bash
 make -C ~/tlig-youtube-updater install
 ```
+
+`make test` runs the tests. Coming from version 0.1, you can delete the folder `target` in
+`~/tlig-youtube-updater`: only the old version used it.
 
 </details>
 
@@ -116,6 +140,8 @@ make -C ~/tlig-youtube-updater install
 * While the consent screen is in testing, Google ends the login after 7 days
   and the app asks you to sign in again.
 * Everything is kept in `~/.config/tlig-yt-updater/`. Never commit your secret.
+* The fonts are Barlow and IBM Plex Mono, under the SIL Open Font License. The icons are
+  Phosphor, under the MIT license.
 
 ## License
 

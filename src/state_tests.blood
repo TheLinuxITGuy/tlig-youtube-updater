@@ -1,0 +1,194 @@
+namespace tlig
+
+/// A state in the middle of its work, as the window shows it.
+fn sample_state(page: Page) -> State {
+    let a = State.new()
+    a.has_secret = true
+    a.page = page
+    for i in 0u64..40 {
+        a.videos.push(Video { id: "v$i", title: "Video $i", date: if i < 20 { "2026-03-1${i % 10}" } else { "2025-12-0${i % 10}" }, description: "Old link: https://old.example", private: i == 3 })
+    }
+    for i in 0u64..5 { a.update(.Tick("v$i")) }
+    a.update(.Protect("v1"))
+    a.saved.rules = [Rule { find: "old", replace: "new" }, Rule { find: "a", replace: "b\nc" }]
+    a.saved.templates = [Template { name: "First", description: "One", comment: "Two" }]
+    let long = ""
+    for i in 0u64..12 { long.push("line $i\n") }
+    let items: Vec<Item> = []
+    for i in 0u64..5 { if Change.new(.Description, "v$i", a.videos[i], "old text", long) is .Some(change) { items.push(Item { change }) } }
+    items[2].status = .Done
+    items[3].status = .Failed("HTTP 403 forbidden: no")
+    items[4].note = SEVERAL_COMMENTS
+    a.set_items(items, .Preview(a.saved.job()))
+    a.links = [Link { url: "https://old.example/${"long".repeat(60)}", videos: [("v1", "Video 1")], health: .Broken, detail: "HTTP 404" }]
+    a.backups = [Backup { path: "/none", time: 1_780_000_000_000, count: 3 }]
+    a.queue = [items[0].change.clone()]
+    a
+}
+
+/// How much is in the window.
+fn parts_of(a: State) -> u64 {
+    let scene = ui.Scene.open<Msg>(8192, a.w, a.h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, draw)
+    scene.node_count()
+}
+
+const PAGES: [Page; 6] = [.Videos, .Edit, .Review, .Links, .History, .Settings]
+
+test "every page draws, also when there is nothing to show" {
+    for page in PAGES {
+        let empty = State.new()
+        empty.page = page
+        assert parts_of(empty) > 25
+        assert parts_of(sample_state(page)) > 40
+    }
+    for (mode, _name) in MODES {
+        let a = sample_state(.Edit)
+        a.update(.Mode(mode))
+        assert parts_of(a) > 60
+    }
+}
+
+test "what lies over the page draws" {
+    let a = sample_state(.Review)
+    let plain = parts_of(a)
+    a.update(.Confirm(true))
+    assert parts_of(a) > plain + 5
+    a.update(.All([.Confirm(false), .Log(true)]))
+    for i in 0u64..100 { a.push_log("Line $i with some words") }
+    assert parts_of(a) > plain + 5
+    a.update(.All([.Log(false), .TemplateMenu(.Some((0, 1190.0, 790.0)))]))
+    assert parts_of(a) > plain
+}
+
+test "the shown videos follow the search and the dates" {
+    let a = sample_state(.Videos)
+    assert a.shown().len() == 40
+    a.update(.Typed { field: "search", text: " VIDEO 1 " })
+    assert a.shown().len() == 11
+    a.update(.Typed { field: "search", text: "" })
+    // "2026-03" includes every day in March.
+    a.update(.Typed { field: "to", text: "2025-12" })
+    assert a.shown().len() == 20
+    a.update(.Typed { field: "to", text: "2026-03" })
+    assert a.shown().len() == 40
+    a.update(.Typed { field: "from", text: "2026" })
+    assert a.shown().len() == 20
+}
+
+test "protected videos are never targets" {
+    let a = sample_state(.Videos)
+    assert a.targets() == ["v0", "v2", "v3", "v4"]
+    a.update(.Protect("v1"))
+    assert a.targets().len() == 5
+    a.update(.UntickAll)
+    a.update(.Typed { field: "search", text: "video 39" })
+    a.update(.TickShown)
+    assert a.targets() == ["v39"]
+    a.update(.Typed { field: "search", text: "video 38" })
+    a.update(.OnlyShown)
+    assert a.targets() == ["v38"]
+}
+
+test "editing the text makes the preview stale" {
+    let a = sample_state(.Review)
+    // Not the protected one, nor the one that is done.
+    assert a.ready() == [0, 3, 4]
+    assert !a.is_stale()
+    a.update(.Edit { field: "rule-0-find", stroke: .Insert("x") })
+    assert a.is_stale()
+    a.update(.Edit { field: "rule-0-find", stroke: .Undo })
+    assert !a.is_stale()
+}
+
+test "select all leaves the ones with a note" {
+    let a = sample_state(.Review)
+    a.update(.SelectAll(false))
+    assert a.ready().is_empty()
+    a.update(.SelectAll(true))
+    assert a.ready() == [0, 3]
+    a.update(.Select(4))
+    assert a.ready() == [0, 3, 4]
+}
+
+test "a dead link becomes the first rule, only once" {
+    let a = sample_state(.Links)
+    a.saved.mode = .AddTop
+    a.saved.rules = [Rule { find: "", replace: "" }, Rule { find: "a", replace: "b" }]
+    a.update(.Fix("https://old.example"))
+    a.update(.Fix("https://old.example"))
+    assert a.saved.rules == [Rule { find: "https://old.example", replace: "" }, Rule { find: "a", replace: "b" }]
+    assert a.saved.mode is .FindReplace
+    assert a.page is .Edit
+}
+
+test "templates are saved, updated, used and deleted" {
+    let a = sample_state(.Edit)
+    a.update(.Mode(.AddTop))
+    a.update(.Edit { field: "add_description", stroke: .Insert("Hello") })
+    a.update(.Typed { field: "template", text: " First " })
+    a.update(.SaveTemplate)
+    a.update(.Typed { field: "template", text: "Second" })
+    a.update(.SaveTemplate)
+    assert a.saved.templates.len() == 2
+    assert a.saved.templates[0] == Template { name: "First", description: "Hello", comment: "" }
+    a.update(.Mode(.ReplaceAll))
+    a.update(.UseTemplate(1))
+    assert a.saved.new_description == "Hello"
+    assert a.template_name == "Second"
+    // It can be taken back, like anything that was typed.
+    a.update(.Edit { field: "new_description", stroke: .Undo })
+    assert a.saved.new_description == ""
+    a.update(.DeleteTemplate(0))
+    assert a.saved.templates.len() == 1
+}
+
+fn change(id: str, kind: Kind) -> Item {
+    let before = if kind is .NewComment { "" } else { "old" }
+    Item { change: Change { kind, id: id.clone(), video_id: id.clone(), title: "", before: before.clone(), after: "new" } }
+}
+
+test "a run that is cut off can be resumed and undone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("tlig") { tmp =>
+            let a = State.new()
+            a.dir = join(tmp, "new")
+            a.set_items([change("a", .Description), change("b", .NewComment), change("c", .Description), change("d", .Description), change("e", .Description)], .Undo)
+            a.saved.protected.push("e")
+            // The protected one is left out.
+            assert a.begin_run(1_780_000_000_000)?.len() == 4
+            assert load_queue(a.dir)?.len() == 4
+
+            a.written(0, .Ok(.None))
+            a.written(1, .Ok(.Some("comment1")))
+            // A backup made now would also undo the ones that may still be on their way.
+            assert load_changes(backups(a.dir)[0].path)?.map({ c => c.id.clone() }) == ["a", "comment1", "c", "d"]
+            a.written(2, .Err("HTTP 500 backendError: "))
+            // The run stops here, before "d".
+            a.finish_run()
+            // A hiccup and the one that was never tried.
+            assert load_queue(a.dir)?.map({ c => c.id.clone() }) == ["c", "d"]
+
+            // Only what was written.
+            assert a.backups.len() == 1 && a.backups[0].count == 2
+            let undo = load_changes(a.backups[0].path)?.map { c => c.reversed() }
+            assert undo[0].after == "old"
+            assert undo[1].kind is .DeleteComment
+            assert undo[1].id == "comment1"
+
+            a.update(.Resume)
+            assert a.ready().len() == 2
+            assert a.page is .Review
+            // What Google refuses isn't worth trying again, so it leaves the queue.
+            let _ = a.begin_run(1_780_000_001_000)?
+            a.written(0, .Err("HTTP 403 forbidden: no"))
+            assert a.queue.map({ c => c.id.clone() }) == ["d"]
+            a.finish_run()
+            // Nothing was written, so there is nothing to undo.
+            assert a.backups.len() == 1
+        }?
+    }
+}

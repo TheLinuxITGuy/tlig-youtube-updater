@@ -1,0 +1,143 @@
+/// Talking to web servers. `curl` does the work, so certificates and proxies are those of the
+/// system.
+namespace tlig
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Get, Post, Put, Delete }
+
+pub struct Request {
+    verb: Verb = .Get
+    url: str
+    /// Sent as `Authorization: Bearer`, if there is one.
+    token: str = ""
+    /// The type of the body, and the body itself.
+    kind: str = ""
+    body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Reply { status: u64, body: str }
+
+/// What a server said to a request for a link.
+@derive(Eq, Show)
+pub enum Probe {
+    Status(u64)
+    /// There is no such site.
+    NoSite
+    NoAnswer(str)
+}
+
+pub shareable service Web default Web.Live {
+    fn send(r: Request) -> Reply fails { Failure }
+    /// Asks for a link, without reading what is there. `head` asks for the headers only.
+    fn probe(url: str, head: bool) -> Probe
+    /// Shows a page in the user's browser.
+    fn browse(url: str)
+}
+
+pub layer Web.Live: Web needs { std.sys.Process } {
+    fn send(r: Request) -> Reply fails { Failure } {
+        let c = "url = ${quoted(r.url)}\nmax-time = 60\nproto = \"=https\"\n"
+        match r.verb {
+            .Get => ()
+            .Post => c.push("request = \"POST\"\n")
+            .Put => c.push("request = \"PUT\"\n")
+            .Delete => c.push("request = \"DELETE\"\n")
+        }
+        if !r.token.is_empty() { c.push("header = ${quoted("Authorization: Bearer ${r.token}")}\n") }
+        if r.verb is .Post | .Put { c.push("header = ${quoted("Content-Type: ${r.kind}")}\ndata-raw = ${quoted(r.body)}\n") }
+        let a = ask(c)?
+        if a.code != 0 { fail Failure { message: "Network error: ${a.why}" } }
+        Reply { status: a.status, body: a.body }
+    }
+
+    fn probe(url: str, head: bool) -> Probe {
+        let c = "url = ${quoted(url)}\nmax-time = 15\nproto = \"=http,https\"\nproto-redir = \"=http,https\"\nlocation\nmax-redirs = 10\nuser-agent = \"Mozilla/5.0 (compatible; link-check)\"\noutput = \"/dev/null\"\n"
+        // A large download would only take time; its headers are all that matters.
+        c.push(if head { "head\n" } else { "max-filesize = 1000000\n" })
+        let a = try { ask(c)? } catch { Failure { message } => return .NoAnswer(message) }
+        // A page that was cut off still answered, unless curl was only on its way there.
+        if a.code == 0 || (a.status >= 200 && !(a.status >= 300 && a.status < 400)) { .Status(a.status) } else if a.code == 6 { .NoSite } else { .NoAnswer(a.why) }
+    }
+
+    fn browse(url: str) { let _ = open_page(url) }
+}
+
+struct Answer { code: u64, status: u64, body: str, why: str }
+
+/// Runs curl. Its options go in through a pipe, because the ones on the command line can be read by
+/// every user of the computer.
+fn ask(options: str) -> Answer needs { std.sys.Process } fails { Failure } {
+    let how = std.sys.SpawnOptions { stdin: .Pipe, ..streams(.Capture, .Capture) }
+    let done = try {
+        let child = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/env", "LC_ALL=C", "curl", "-q", "--config", "-"]), how)?
+        let sent = try child.write_all("silent\nshow-error\ngloboff\nconnect-timeout = 15\nwrite-out = \"\\n%{http_code}\"\n$options")
+        child.close_stdin()
+        let out = std.sys.IoChild.close(move child)?
+        // A curl that ended early has said why.
+        if sent is .Err(e) { if out.status == .Code(0) { fail e.clone() } }
+        out
+    } catch { e => fail Failure { message: "Could not run curl: ${e.kind.message()}" } }
+    let code: u64 = match done.status { .Code(n) => n.to_u64(), _ => 1000 }
+    if code == 127 { fail Failure { message: "Install curl, then try again" } }
+    let end = (try done.stdout.rfind("\n")).ok() ?? 0
+    let status = if done.stdout.is_empty() { 0 } else { parse_number(done.stdout[end + 1..done.stdout.len]) ?? 0 }
+    Answer { code, status, body: done.stdout[0..end].clone(), why: curl_said(done.stderr) }
+}
+
+/// Text in the way that curl's options need it.
+fn quoted(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+}
+
+/// Why curl gave up, on one line and without its own name and number in front.
+fn curl_said(stderr: str) -> str {
+    // Certificate problems come with a page of advice.
+    let (line, _) = cut(stderr.trim(), "\n") ?? (stderr.trim(), "")
+    if line.is_empty() { return "curl gave up" }
+    if line.starts_with("curl: (") { if cut(line, ") ") is .Some((_, why)) { return why.clone() } }
+    line
+}
+
+/// `name=value&…`, with everything encoded that has a meaning there.
+pub fn form(pairs: [(str, str)]) -> str {
+    let out = ""
+    for (k, v) in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, k, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, v, .Component)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+pub fn text_of(s: str) -> std.json.Value { .Str(s.clone()) }
+
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in fields { o.push(k, v.clone()) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// What is at a path such as `items/0/id`; `Null` if there is nothing.
+pub fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let (key, rest) = cut(path, "/") ?? (path.clone(), "")
+    let next = if parse_number(key) is .Some(i) { v.at_view(i) } else { v.get_view(key) }
+    let .Some(found) = next else { return .Null }
+    let here = found.to_owned()
+    if rest.is_empty() { here } else { at(here, rest) }
+}
+
+/// The text at a path.
+pub fn text_at(v: std.json.Value, path: str) -> Option<str> { at(v, path).as_str() }
+
+/// The items of a list; none for anything else.
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}

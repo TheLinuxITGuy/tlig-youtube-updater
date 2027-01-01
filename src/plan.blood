@@ -1,0 +1,264 @@
+/// What would change. Nothing here touches the network, a file or the window, so it is easy to test.
+namespace tlig
+
+@derive(Eq, Show, std.Json)
+pub struct Rule { find: str, replace: str }
+
+@derive(Eq, Show)
+pub struct Video {
+    id: str
+    title: str = ""
+    description: str = ""
+    /// `YYYY-MM-DD`.
+    date: str = ""
+    private: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { FindReplace, ReplaceAll, AddTop, AddBottom }
+
+/// What to do to the ticked videos.
+@derive(Eq, Show)
+pub struct Job {
+    mode: Mode = .FindReplace
+    rules: Vec<Rule> = []
+    /// Find and replace also looks at your comments.
+    comments_too: bool = false
+    /// New or added text. An empty one leaves that kind alone.
+    description: str = ""
+    comment: str = ""
+    keep_chapters: bool = false
+    post_missing: bool = false
+}
+
+/// Whether there is nothing but white space.
+pub fn blank(s: str) -> bool { trimmed(s).is_empty() }
+
+/// Whether comments may change.
+pub fn Job.comments(j: Job) -> bool { if j.mode is .FindReplace { j.comments_too } else { !blank(j.comment) } }
+
+pub fn Job.is_empty(j: Job) -> bool {
+    if j.mode is .FindReplace { j.rules.all({ r => r.find.is_empty() }) } else { blank(j.description) && blank(j.comment) }
+}
+
+pub fn Job.posts_missing(j: Job) -> bool { j.post_missing && !(j.mode is .FindReplace) && j.comments() }
+
+/// The text that a video should end up with.
+pub fn Job.result(j: Job, kind: Kind, before: str, video: Video) -> str {
+    if j.mode is .FindReplace { return apply_rules(before, j.rules) }
+    let template = if kind is .Description { j.description.clone() } else { j.comment.clone() }
+    if blank(template) { return before.clone() }
+    let new = fill(template, video)
+    // For example only {chapters}, on a video that has none.
+    if blank(new) { return before.clone() }
+    if j.mode is .ReplaceAll {
+        let kept = chapters(video.description)
+        if kind is .Description && j.keep_chapters && !kept.is_empty() && !new.contains(kept) { return "${trimmed_end(new)}\n\n$kept" }
+        return new
+    }
+    // Adding twice would repeat the block.
+    if before.contains(trimmed(new)) { return before.clone() }
+    if blank(before) { return new }
+    if j.mode is .AddTop { "${trimmed_end(new)}\n\n$before" } else { "${trimmed_end(before)}\n\n$new" }
+}
+
+/// Fills `{title}`, `{url}`, `{date}` and `{chapters}` for one video.
+pub fn fill(template: str, video: Video) -> str {
+    // The title goes in last, so braces in a title are left as they are.
+    template
+        .replace("{url}", "https://youtu.be/${video.id}")
+        .replace("{date}", video.date)
+        .replace("{chapters}", chapters(video.description))
+        .replace("{title}", video.title)
+}
+
+/// The list of times that YouTube turns into chapters: it starts at 0:00 and has at least three
+/// lines, each with the time first or last.
+pub fn chapters(description: str) -> str {
+    let lines = lines_of(description)
+    let .Some(start) = lines.find_index({ l => line_time(l) == .Some(0) }) else { return "" }
+    let end = start
+    while end < lines.len() && line_time(lines[end]) is .Some(_) { end += 1 }
+    if end - start < 3 { "" } else { std.text.join(lines[start..end].to_vec(), "\n") }
+}
+
+/// The time that a line starts or ends with.
+fn line_time(line: str) -> Option<u64> {
+    let words: Vec<str> = []
+    for w in line.split_whitespace() {
+        let bare = without_marks(w)
+        if !bare.is_empty() { words.push(bare) }
+    }
+    if words.is_empty() { return .None }
+    if seconds(words[0]) is .Some(s) { return .Some(s) }
+    seconds(words[words.len() - 1])
+}
+
+/// `word` without what is neither a letter nor a digit at its start and end.
+fn without_marks(word: str) -> str {
+    let (from, to) = (word.len, 0u64)
+    let at = 0u64
+    while at < word.len {
+        let d = word.decode_char(at)
+        if std.text.is_alphanumeric(d.c) {
+            if from > at { from = at }
+            to = at + d.len
+        }
+        at += d.len
+    }
+    if from < to { word[from..to].clone() } else { "" }
+}
+
+/// Reads `1:05` or `1:02:03`.
+fn seconds(word: str) -> Option<u64> {
+    let parts = word.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let total = 0u64
+    for p in parts {
+        if p.is_empty() || p.len > 2 { return .None }
+        let .Some(n) = parse_number(p) else { return .None }
+        total = total * 60 + n
+    }
+    .Some(total)
+}
+
+/// The lines of a text, without their ends.
+pub fn lines_of(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let lines = text.split("\n")
+    if text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    lines.map { l => if l.ends_with("\r") { l[0..l.len - 1].clone() } else { l.clone() } }
+}
+
+/// Whether two texts match, apart from the outer white space and the line ends, which YouTube may
+/// tidy up when it saves.
+pub fn same(a: str, b: str) -> bool { trimmed(a.replace("\r\n", "\n")) == trimmed(b.replace("\r\n", "\n")) }
+
+fn is_blank_at(s: str, at: u64) -> (bool, u64) {
+    let d = s.decode_char(at)
+    (std.text.is_whitespace(d.c), d.len)
+}
+
+/// `s` without white space at its end, in any script.
+pub fn trimmed_end(s: str) -> str {
+    let to = s.len
+    while to > 0 {
+        let at = s.char_start_before(to)
+        if !is_blank_at(s, at).0 { break }
+        to = at
+    }
+    s[0..to].clone()
+}
+
+/// `s` without white space at its start and end, in any script.
+pub fn trimmed(s: str) -> str {
+    let t = trimmed_end(s)
+    let from = 0u64
+    while from < t.len {
+        let (blank, len) = is_blank_at(t, from)
+        if !blank { break }
+        from += len
+    }
+    t[from..t.len].clone()
+}
+
+const NOT_IN_LINKS: str = "<>\"'|"
+
+/// Every web link in the text, without the punctuation after it.
+pub fn links(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let at = 0u64
+    while at <= text.len {
+        let (ends, len) = if at == text.len { (true, 1u64) } else {
+            let (blank, len) = is_blank_at(text, at)
+            (blank || NOT_IN_LINKS.contains(text[at..at + len]), len)
+        }
+        if ends {
+            if link_in(text[from..at]) is .Some(link) { out.push(link) }
+            from = at + len
+        }
+        at += len
+    }
+    out
+}
+
+fn link_in(word: str) -> Option<str> {
+    let start = (try word.find("https://")).ok() ?? (try word.find("http://")).ok() ?? word.len
+    let end = word.len
+    let b: [u8] = word
+    while end > start {
+        let c = b[end - 1]
+        if c == ')' { if word[start..end].contains("(") { break } } else if !".,;:!?]}*".contains(word[word.char_start_before(end)..end]) { break }
+        end -= 1
+    }
+    if end > start + 8 { .Some(word[start..end].clone()) } else { .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Description, Comment, NewComment, DeleteComment }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Description => "Description", .Comment => "Comment", .NewComment => "New comment", .DeleteComment => "Delete comment" }
+}
+
+/// One text to write. This is what the queue and the backups consist of.
+@derive(Eq, Show, std.Json)
+pub struct Change {
+    kind: Kind
+    /// The video for a description or a new comment, otherwise the comment.
+    id: str
+    video_id: str
+    title: str
+    before: str
+    after: str
+}
+
+/// Nothing if the text stays the same.
+pub fn Change.new(kind: Kind, id: str, video: Video, before: str, after: str) -> Option<Change> {
+    if same(after, before) { return .None }
+    .Some(Change { kind, id: id.clone(), video_id: video.id.clone(), title: video.title.clone(), before: before.clone(), after: after.clone() })
+}
+
+/// The change that puts things back.
+pub fn Change.reversed(c: Change) -> Change {
+    let kind: Kind = match c.kind { .NewComment => .DeleteComment, .DeleteComment => .NewComment, _ => c.kind }
+    Change { kind, id: if kind is .NewComment { c.video_id.clone() } else { c.id.clone() }, before: c.after.clone(), after: c.before.clone(), ..c.clone() }
+}
+
+/// Whether both change the same text.
+pub fn Change.is_same_place(c: Change, other: Change) -> bool { c.kind == other.kind && c.id == other.id }
+
+/// Why YouTube would reject the new text.
+pub fn Change.problem(c: Change) -> Option<str> {
+    if c.kind is .Description {
+        if c.after.len > 5000 { return .Some("New description is over 5000 bytes") }
+        if c.after.contains("<") || c.after.contains(">") { return .Some("YouTube does not allow < or > in descriptions") }
+    }
+    if c.kind is .Comment | .NewComment { if blank(c.after) { return .Some("A comment can't be empty") } }
+    .None
+}
+
+/// Runs the rules in order. Running them again changes nothing if the replacement contains the
+/// text to find, for example when adding to a link.
+pub fn apply_rules(text: str, rules: [Rule]) -> str {
+    let out = text.clone()
+    for r in rules {
+        if r.find.is_empty() { continue }
+        out = if r.replace.contains(r.find) {
+            std.text.join(out.split(r.replace).map({ part => part.replace(r.find, r.replace) }), r.replace)
+        } else { out.replace(r.find, r.replace) }
+    }
+    out
+}
+
+/// The lines that differ, without the matching ones at the start and the end.
+pub fn changed_lines(before: str, after: str) -> (Vec<str>, Vec<str>) {
+    let (a, b) = (lines_of(before), lines_of(after))
+    let most = std.num.min(a.len(), b.len())
+    let start = 0u64
+    while start < most && a[start] == b[start] { start += 1 }
+    let end = 0u64
+    while end < most - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    (a[start..a.len() - end].to_vec(), b[start..b.len() - end].to_vec())
+}

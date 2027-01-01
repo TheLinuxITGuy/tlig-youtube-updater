@@ -1,0 +1,342 @@
+/// Google sign-in and the few calls to the YouTube Data API that the app needs.
+namespace tlig
+
+const API: str = "https://www.googleapis.com/youtube/v3"
+const SCOPE: str = "https://www.googleapis.com/auth/youtube.force-ssl"
+/// How long the user has to sign in, in nanoseconds.
+const SIGN_IN_TIME: u64 = 300_000_000_000
+
+fn failure(message: str) -> Failure { Failure { message: message.clone() } }
+
+// ---------------------------------------------------------------------------
+// The secret and the login
+// ---------------------------------------------------------------------------
+
+/// The "Desktop app" OAuth client that was downloaded from Google Cloud.
+struct Secret { id: str, secret: str, auth_uri: str, token_uri: str }
+
+fn is_google(url: str) -> bool { url.starts_with("https://accounts.google.com/") || url.starts_with("https://oauth2.googleapis.com/") }
+
+pub fn Secret.parse(text: str) -> Secret fails { Failure } {
+    let json = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail failure("Not a JSON file") }
+    let c = at(json, "installed")
+    if c.is_null() { fail failure("This is not a \"Desktop app\" OAuth client. Create one of that type in Google Cloud.") }
+    let parts: Vec<str> = []
+    for key in ["client_id", "client_secret", "auth_uri", "token_uri"] {
+        let .Some(v) = text_at(c, key) else { fail failure("The secret file has no $key") }
+        parts.push(v)
+    }
+    if !is_google(parts[2]) || !is_google(parts[3]) { fail failure("The secret file points somewhere other than Google") }
+    Secret { id: parts[0].clone(), secret: parts[1].clone(), auth_uri: parts[2].clone(), token_uri: parts[3].clone() }
+}
+
+fn secret_path(dir: str) -> str { join(dir, "client_secret.json") }
+fn token_path(dir: str) -> str { join(dir, "token.json") }
+
+pub fn has_secret(dir: str) -> bool needs { std.sys.Fs } { is_file(secret_path(dir)) }
+
+/// Checks the downloaded file and keeps a private copy.
+pub fn import_secret(vars: Vars, path: str) needs { std.sys.Fs } fails { Failure } {
+    let from = if after(path, "~/") is .Some(rest) { join(vars.home(), rest) } else { path.clone() }
+    let text = try { std.sys.Fs.read_text(from)? } catch {
+        std.sys.IoError { kind, .. } => fail failure("Could not read $from: ${kind.message()}")
+        std.Malformed { .. } => fail failure("Not a JSON file")
+    }
+    let _ = Secret.parse(text)?
+    save_text(secret_path(vars.config()), text)?
+}
+
+pub fn sign_out(dir: str) needs { std.sys.Fs } fails { Failure } {
+    try { discard(token_path(dir))? } catch { e => fail Failure.io("Could not remove the login", e) }
+}
+
+/// The answer as JSON, or what went wrong as `HTTP <status> <reason>: <message>`.
+fn json_of(r: Reply) -> std.json.Value fails { Failure } {
+    let json = (try std.json.Value.parse(r.body)).ok() ?? .Null
+    if r.status >= 200 && r.status < 300 { return json }
+    let reason = text_at(json, "error/errors/0/reason") ?? text_at(json, "error") ?? "unknown"
+    let message = text_at(json, "error/message") ?? text_at(json, "error_description") ?? ""
+    fail failure("HTTP ${r.status} $reason: $message")
+}
+
+fn post_form(url: str, pairs: [(str, str)]) -> std.json.Value needs { Web } fails { Failure } {
+    json_of(Web.send(Request { verb: .Post, url: url.clone(), kind: "application/x-www-form-urlencoded", body: form(pairs) })?)?
+}
+
+/// What a failed write means for the rest of the run.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// This change can't be made; the others can.
+    Refused
+    /// YouTube had a hiccup with this change; it is worth trying later.
+    Later
+    /// Nothing else will work right now either.
+    Stop
+}
+
+pub fn verdict(error: str) -> Verdict {
+    if ["Network error", "HTTP 401", "HTTP 429"].any({ s => error.starts_with(s) }) { return .Stop }
+    if ["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"].any({ s => error.contains(s) }) { return .Stop }
+    if error.starts_with("HTTP 5") { .Later } else { .Refused }
+}
+
+/// What signing in needs from the computer.
+pub bundle SignInHost = { Web, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+
+pub struct Client { token: str }
+
+/// Uses the saved login, or opens the browser to sign in.
+pub fn Client.sign_in(desk: Desk) -> Client needs { SignInHost } fails { Failure } {
+    let dir = desk.vars.config()
+    let .Some(text) = read(secret_path(dir)) else { fail failure("Add your Google client secret JSON first") }
+    let secret = Secret.parse(text)?
+    let saved = text_at((try std.json.Value.parse(read(token_path(dir)) ?? "")).ok() ?? .Null, "refresh_token")
+    let token: std.json.Value = .Null
+    if saved is .Some(refresh) {
+        let r = try post_form(secret.token_uri, [("client_id", secret.id.clone()), ("client_secret", secret.secret.clone()), ("refresh_token", refresh.clone()), ("grant_type", "refresh_token")])
+        match r {
+            .Ok(v) => token = v.clone()
+            .Err(e) => {
+                // Signing in again would not help while Google can't be reached.
+                if e.message.starts_with("Network error") || e.message.starts_with("HTTP 5") { fail e.clone() }
+                desk.log("The saved login has ended (${e.message}).")
+            }
+        }
+    }
+    if token.is_null() { token = browser_login(secret, desk)? }
+    if text_at(token, "refresh_token") is .Some(refresh) { save_text(token_path(dir), object([("refresh_token", text_of(refresh))]).encode())? }
+    let .Some(access) = text_at(token, "access_token") else { fail failure("Google returned no access token") }
+    Client { token: access }
+}
+
+fn random_text() -> str needs { std.sys.Random } fails { Failure } {
+    try { std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad) } catch { std.os.Errno { .. } => fail failure("No random source") }
+}
+
+/// The standard sign-in for desktop programs: Google sends the browser back to this computer.
+fn browser_login(secret: Secret, desk: Desk) -> std.json.Value needs { SignInHost } fails { Failure } {
+    let (verifier, state) = (random_text()?, random_text()?)
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { e => fail Failure.io("Could not wait for the browser", e) }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => fail Failure.io("Could not wait for the browser", e) }
+    let redirect = "http://127.0.0.1:$port"
+    let query = form([
+        ("response_type", "code"), ("client_id", secret.id.clone()), ("redirect_uri", redirect.clone()), ("scope", SCOPE), ("state", state.clone()),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)), ("code_challenge_method", "S256"), ("access_type", "offline"), ("prompt", "consent"),
+    ])
+    let url = "${secret.auth_uri}?$query"
+    desk.log("Sign in with your browser. If it did not open, visit:\n$url")
+    Web.browse(url)
+    let code = wait_for_code(listener, state, desk)?
+    post_form(secret.token_uri, [
+        ("client_id", secret.id.clone()), ("client_secret", secret.secret.clone()), ("code", code), ("code_verifier", verifier.clone()),
+        ("redirect_uri", redirect.clone()), ("grant_type", "authorization_code"),
+    ])?
+}
+
+fn wait_for_code(listener: std.os.Fd, state: str, desk: Desk) -> str needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    let until = std.sys.Clock.now() + SIGN_IN_TIME
+    loop {
+        if desk.stopped() { fail failure("Sign-in cancelled") }
+        if std.sys.Clock.now() > until { fail failure("Sign-in timed out") }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(browser) = move r else {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        let result = callback(first_line(browser), state)
+        let page = if result is .Some(.Ok(_)) { "Signed in. You can close this tab." } else { "Sign-in did not complete." }
+        let _ = try std.sys.Net.send(browser, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${page.len}\r\nConnection: close\r\n\r\n$page")
+        std.sys.Net.close_quiet(move browser)
+        match result {
+            .Some(.Ok(code)) => return code.clone()
+            .Some(.Err(why)) => fail failure(why)
+            .None => ()
+        }
+    }
+}
+
+/// The first line that a browser sends, which it has two seconds for.
+fn first_line(browser: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(browser, true)
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < until && got.len() < 8192 && got.view_of().find_index({ c => c == '\n' }) is .None {
+        match (try std.sys.Net.recv_upto(browser, mut got, 8192)) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(20)) } else { break }
+        }
+    }
+    let text = got.into_str_lossy()
+    let (line, _) = cut(text, "\n") ?? (text.clone(), "")
+    line
+}
+
+/// Reads `GET /?state=…&code=… HTTP/1.1`. Nothing for requests that have to do with something else.
+fn callback(line: str, state: str) -> Option<Result<str, str>> {
+    let words = line.split_whitespace()
+    if words.len() < 2 { return .None }
+    let .Some((_, query)) = cut(words[1], "?") else { return .None }
+    let get = Map.new<str, str>()
+    for p in query.split("&") {
+        let .Some((k, v)) = cut(p, "=") else { continue }
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, v)
+        if !get.contains_str(k) { get.insert(k, plain) }
+    }
+    if get.get_cloned_str("state") != .Some(state.clone()) { return .None }
+    if get.get_cloned_str("code") is .Some(code) { return .Some(.Ok(code)) }
+    .Some(.Err("Google refused: ${get.get_cloned_str("error") ?? ""}"))
+}
+
+// ---------------------------------------------------------------------------
+// The API
+// ---------------------------------------------------------------------------
+
+fn Client.get(c: Client, path: str, query: [(str, str)]) -> std.json.Value needs { Web } fails { Failure } {
+    json_of(Web.send(Request { url: "$API/$path?${form(query)}", token: c.token.clone() })?)?
+}
+
+/// PUT updates, POST creates.
+fn Client.send(c: Client, verb: Verb, path: str, body: std.json.Value) -> std.json.Value needs { Web } fails { Failure } {
+    json_of(Web.send(Request { verb, url: "$API/$path?part=snippet", token: c.token.clone(), kind: "application/json", body: body.encode() })?)?
+}
+
+/// Every item of every page.
+fn Client.all(c: Client, path: str, query: Vec<(str, str)>) -> Vec<std.json.Value> needs { Web } fails { Failure } {
+    let items: Vec<std.json.Value> = []
+    let page = ""
+    loop {
+        let q = query.clone()
+        if !page.is_empty() { q.push(("pageToken", page.clone())) }
+        let json = c.get(path, q)?
+        items.append_move(items_of(at(json, "items")))
+        let .Some(next) = text_at(json, "nextPageToken") else { return items }
+        page = next
+    }
+}
+
+/// The ids of your channel and of the playlist with its uploads.
+pub fn Client.channel(c: Client) -> (str, str) needs { Web } fails { Failure } {
+    let channel = at(c.get("channels", [("part", "contentDetails"), ("mine", "true")])?, "items/0")
+    let .Some(id) = text_at(channel, "id") else { fail failure("This Google account has no YouTube channel") }
+    let .Some(uploads) = text_at(channel, "contentDetails/relatedPlaylists/uploads") else { fail failure("No uploads playlist") }
+    (id, uploads)
+}
+
+/// All your uploads, newest first.
+pub fn Client.videos(c: Client) -> Vec<Video> needs { Web } fails { Failure } {
+    let (_, uploads) = c.channel()?
+    let ids: Vec<str> = []
+    for i in c.all("playlistItems", [("part", "contentDetails"), ("playlistId", uploads), ("maxResults", "50")])? {
+        if text_at(i, "contentDetails/videoId") is .Some(id) { ids.push(id) }
+    }
+    c.details(ids)?
+}
+
+/// The current title and description of these videos.
+pub fn Client.details(c: Client, ids: [str]) -> Vec<Video> needs { Web } fails { Failure } {
+    let videos: Vec<Video> = []
+    let from = 0u64
+    while from < ids.len {
+        let to = std.num.min(from + 50, ids.len)
+        let found = c.get("videos", [("part", "snippet,status"), ("id", std.text.join(ids[from..to].to_vec(), ","))])?
+        for v in items_of(at(found, "items")) {
+            let s = at(v, "snippet")
+            let date = text_at(s, "publishedAt") ?? ""
+            videos.push(Video {
+                id: text_at(v, "id") ?? ""
+                title: text_at(s, "title") ?? ""
+                description: text_at(s, "description") ?? ""
+                date: date[0..date.floor_char_boundary(std.num.min(10, date.len))].clone()
+                private: text_at(v, "status/privacyStatus") == .Some("private")
+            })
+        }
+        from = to
+    }
+    videos
+}
+
+/// Your own top-level comments on a video, as id and text. Nothing if comments are turned off.
+fn Client.my_comments(c: Client, channel: str, video_id: str) -> Option<Vec<(str, str)>> needs { Web } fails { Failure } {
+    let threads = try { c.all("commentThreads", [("part", "snippet"), ("videoId", video_id.clone()), ("maxResults", "100"), ("textFormat", "plainText")])? } catch {
+        e => if e.message.contains("commentsDisabled") { return .None } else { fail e }
+    }
+    let mine: Vec<(str, str)> = []
+    for t in threads {
+        let comment = at(t, "snippet/topLevelComment")
+        if text_at(comment, "snippet/authorChannelId/value") != .Some(channel.clone()) { continue }
+        if text_at(comment, "id") is .Some(id) { if text_at(comment, "snippet/textOriginal") is .Some(text) { mine.push((id, text)) } }
+    }
+    .Some(mine)
+}
+
+pub const SEVERAL_COMMENTS: str = "You have several comments here. Tick the one to change."
+
+/// Changes to your comments, or a new comment where you have none.
+pub fn Client.comment_changes(c: Client, channel: str, video: Video, job: Job) -> Vec<Item> needs { Web } fails { Failure } {
+    // Private videos can't take comments.
+    if video.private { return [] }
+    let .Some(mine) = c.my_comments(channel, video.id)? else { return [] }
+    let out: Vec<Item> = []
+    if mine.is_empty() && job.posts_missing() {
+        if Change.new(.NewComment, video.id, video, "", job.result(.NewComment, "", video)) is .Some(change) { out.push(Item { change }) }
+        return out
+    }
+    // Changing several comments the same way is rarely what anyone wants.
+    let unsure = mine.len() > 1 && !(job.mode is .FindReplace)
+    for (id, before) in mine {
+        let .Some(change) = Change.new(.Comment, id, video, before, job.result(.Comment, before, video)) else { continue }
+        out.push(if unsure { Item { change, selected: false, note: SEVERAL_COMMENTS } } else { Item { change } })
+    }
+    out
+}
+
+fn Client.comment_text(c: Client, id: str) -> Option<str> needs { Web } fails { Failure } {
+    text_at(c.get("comments", [("part", "snippet"), ("id", id.clone()), ("textFormat", "plainText")])?, "items/0/snippet/textOriginal")
+}
+
+const STALE: str = "Edited since the preview, so it was left alone. Preview again."
+
+/// Writes one change, unless the text was edited since the preview. A change that is already in
+/// place counts as written, so a run that was cut off can be repeated. Returns the id of a comment
+/// that was posted.
+pub fn Client.write(c: Client, channel: str, change: Change) -> Option<str> needs { Web } fails { Failure } {
+    match change.kind {
+        .Description => {
+            let now = at(c.get("videos", [("part", "snippet"), ("id", change.id.clone())])?, "items/0/snippet")
+            if now.is_null() { fail failure("The video was not found") }
+            let current = text_at(now, "description") ?? ""
+            if same(current, change.after) { return .None }
+            if !same(current, change.before) { fail failure(STALE) }
+            // YouTube clears any of these fields that are left out of an update.
+            let snippet: Vec<(str, std.json.Value)> = [("description", text_of(change.after))]
+            for key in ["title", "categoryId", "tags", "defaultLanguage", "defaultAudioLanguage"] {
+                if now.get_view(key) is .Some(v) { snippet.push((key.clone(), v.to_owned())) }
+            }
+            let _ = c.send(.Put, "videos", object([("id", text_of(change.id)), ("snippet", object(snippet))]))?
+        }
+        .Comment => {
+            let .Some(current) = c.comment_text(change.id)? else { fail failure("The comment was not found") }
+            if same(current, change.after) { return .None }
+            if !same(current, change.before) { fail failure(STALE) }
+            let _ = c.send(.Put, "comments", object([("id", text_of(change.id)), ("snippet", object([("textOriginal", text_of(change.after))]))]))?
+        }
+        .NewComment => {
+            let .Some(mine) = c.my_comments(channel, change.video_id)? else { fail failure("Comments are turned off") }
+            for (id, text) in mine { if same(text, change.after) { return .Some(id.clone()) } }
+            if !mine.is_empty() { fail failure("You already have a comment here") }
+            let comment = object([("snippet", object([("textOriginal", text_of(change.after))]))])
+            let made = c.send(.Post, "commentThreads", object([("snippet", object([("videoId", text_of(change.video_id)), ("topLevelComment", comment)]))]))?
+            let id = text_at(made, "snippet/topLevelComment/id")
+            return if id is .Some(_) { id } else { text_at(made, "id") }
+        }
+        .DeleteComment => {
+            // It may already be gone.
+            let .Some(current) = c.comment_text(change.id)? else { return .None }
+            if !same(current, change.before) { fail failure(STALE) }
+            let _ = json_of(Web.send(Request { verb: .Delete, url: "$API/comments?${form([("id", change.id.clone())])}", token: c.token.clone() })?)?
+        }
+    }
+    .None
+}

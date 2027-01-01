@@ -1,0 +1,639 @@
+/// The window: the sidebar, the six pages, the bar at the bottom and what lies over them.
+namespace tlig
+
+const NAV_W: f32 = 210.0
+const STATUS_H: f32 = 41.0
+/// The most lines that are shown of each side of a change before the rest is folded.
+const DIFF_LINES: u64 = 6
+const DIFF_H: f32 = 19.0
+/// What one write costs. A new Google project usually gets 10,000 a day.
+const WRITE_COST: u64 = 50
+const CHANNEL_URL: str = "https://www.youtube.com/@TheLinuxITGuy"
+
+pub fn draw(a: State, mut v: ui.View<Msg>) {
+    let (w, h) = (a.w, a.h)
+    let back = v.style(ui.Style { bg: .Some(a.palette.bg), clip_children: true })
+    v.stack("window", ui.Box { w: px(w), h: px(h), style: back }) { mut v =>
+        v.row("all", ui.Box { w: px(w), h: px(h) }) { mut v =>
+            sidebar(mut v, a, h)
+            v.col("right", ui.Box { w: px(w - NAV_W), h: px(h) }) { mut v =>
+                // The room is that of the content, without the space around it.
+                let (pw, ph) = (w - NAV_W - 48.0, h - STATUS_H - 36.0)
+                v.col("page", ui.Box { w: px(w - NAV_W), h: px(h - STATUS_H), gap: GAP, pad: ui.Insets.xy(24.0, 18.0) }) { mut v =>
+                    match a.page {
+                        .Videos => videos_page(mut v, a, pw, ph)
+                        .Edit => edit_page(mut v, a, pw, ph)
+                        .Review => review_page(mut v, a, pw, ph)
+                        .Links => links_page(mut v, a, pw, ph)
+                        .History => history_page(mut v, a, pw, ph)
+                        .Settings => settings_page(mut v, a, pw, ph)
+                    }
+                }
+                status(mut v, a, w - NAV_W)
+            }
+        }
+        if a.log_open { log_box(mut v, a) }
+        if a.confirm { confirm_box(mut v, a) }
+        if a.template_menu is .Some((i, x, y)) { template_box(mut v, a, i, x, y) }
+        if a.tip is .Some(t) { tip_box(mut v, a, t) }
+    }
+}
+
+fn sidebar(mut v: ui.View<Msg>, a: State, h: f32) {
+    let p = a.palette
+    let back = v.style(ui.Style { bg: .Some(p.bg) })
+    let inner = NAV_W - 16.0
+    let names: [(Page, str, u64); 6] = [
+        (.Videos, "1   Videos", a.targets().len())
+        (.Edit, "2   Edit", 0)
+        (.Review, "3   Review", a.ready().len())
+        (.Links, "Link check", 0)
+        (.History, "History", a.queue.len())
+        (.Settings, "Settings", 0)
+    ]
+    v.col("nav", ui.Box { w: px(NAV_W), h: px(h), gap: GAP, pad: ui.Insets.xy(8.0, 14.0), style: back }) { mut v =>
+        draw_box(mut v, NAV_W - 1.0, 0.0, 1.0, h, p.line, 0.0)
+        v.row("mark", ui.Box { h: px(44.0), gap: 10.0, align: .Center }) { mut v =>
+            if a.logo is .Some(i) {
+                v.image("logo", ui.Size { w: 44.0, h: 44.0 }, i.0)
+            }
+            v.col("name", ui.Box { w: .Hug }) { mut v =>
+                label_of(mut v, "top", "YouTube", 17.0, p.text, BOLD)
+                words(mut v, "bottom", "Updater", p.dim)
+            }
+        }
+        gap(mut v, "under", 8.0)
+        for (page, name, n) in names {
+            if page is .Links {
+                gap(mut v, "above-line", 1.0)
+                separator(mut v, a, "line")
+                gap(mut v, "below-line", 1.0)
+            }
+            let on = a.page == page
+            let shown = if n > 0 { "$name   ($n)" } else { name.clone() }
+            let style = v.style(ui.Style {
+                radius: 8.0
+                bg: .Some(if on { mix(p.bg, p.accent, 0.38) } else { ui.Color.clear() })
+                hover_bg: .Some(if on { mix(p.bg, p.accent, 0.45) } else { mix(p.bg, p.text, 0.08) })
+            })
+            v.stack(name, ui.Box { w: px(inner), h: px(38.0), style }) { mut v => draw_text(mut v, shown, ui.Rect { x: 14.0, y: 0.0, w: inner - 14.0, h: 38.0 }, 15.0, p.text, BODY, .Left) }
+            v.on_click(.Open(page))
+            if on { v.describe(ui.SELECTED, "") }
+            v.describe_label(shown)
+        }
+    }
+}
+
+fn status(mut v: ui.View<Msg>, a: State, w: f32) {
+    let p = a.palette
+    let back = v.style(ui.Style { bg: .Some(p.bg) })
+    let busy = if a.progress is .Some((n, all)) { "${a.busy} $n of $all" } else { a.busy.clone() }
+    // The last line of the log gets what the rest leaves.
+    let room = w - 16.0 - 10.0 - 62.0 - (if a.is_busy() { v.measure_text(busy, font(15.0, BODY)) + 18.0 + 66.0 + 30.0 } else { 0.0 })
+    v.row("status", ui.Box { w: px(w), h: px(STATUS_H), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: back }) { mut v =>
+        draw_box(mut v, 0.0, 0.0, w, 1.0, p.line, 0.0)
+        if a.is_busy() {
+            spinner(mut v, a, "spinner")
+            words(mut v, "busy", busy, p.text)
+            v.describe_live_polite()
+            button(mut v, a, "Stop", true, .Stop)
+        }
+        one_line(mut v, "last", if a.log.is_empty() { "Ready" } else { a.log[a.log.len() - 1] }, std.f32.max(room, 10.0), 22.0, 15.0, p.dim, BODY)
+        v.space()
+        button(mut v, a, "Log", true, .Log(true))
+    }
+}
+
+/// The name of a page and what it is for. It takes `TITLE_H` with the gap under it.
+fn title(mut v: ui.View<Msg>, a: State, name: str, help: str) {
+    label_of(mut v, "title", name, 24.0, a.palette.text, BOLD)
+    v.describe_heading()
+    one_line(mut v, "help", help, a.w - NAV_W - 48.0, 24.0, 15.0, a.palette.dim, BODY)
+}
+
+/// What is left of `h` under things of these heights, with a gap after each.
+fn left_of(h: f32, above: [f32]) -> f32 {
+    let r = h
+    for x in above { r -= x + GAP }
+    std.f32.max(r, 40.0)
+}
+
+/// How high the big title is.
+const TITLE: f32 = 32.0
+
+// ---------------------------------------------------------------------------
+// Videos
+// ---------------------------------------------------------------------------
+
+fn videos_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    let why = a.blocked()
+    title(mut v, a, "Videos", "Tick the videos you want to change.")
+    beside(mut v, "load", 36.0) { mut v =>
+        if a.videos.is_empty() { primary(mut v, a, "Load", "Load my videos", why.is_empty(), .Load) } else { button(mut v, a, "Reload", why.is_empty(), .Load) }
+        if !why.is_empty() { words(mut v, "why", why, p.dim) }
+    }
+    if a.videos.is_empty() { return }
+    beside(mut v, "filter", LINE) { mut v =>
+        typing(mut v, a, "search", "Search titles", a.search, 256.0)
+        words(mut v, "from-name", "From", p.text)
+        typing(mut v, a, "from", "YYYY-MM-DD", a.from, 141.0)
+        words(mut v, "to-name", "To", p.text)
+        typing(mut v, a, "to", "YYYY-MM-DD", a.to, 141.0)
+    }
+    let shown = a.shown()
+    let ticked = a.targets().len()
+    beside(mut v, "tick", 36.0) { mut v =>
+        button(mut v, a, "Tick shown", true, .TickShown)
+        button(mut v, a, "Only shown", true, .OnlyShown)
+        button(mut v, a, "Untick all", true, .UntickAll)
+        words(mut v, "count", "${shown.len()} shown · $ticked ticked", p.dim)
+        v.space()
+        onward(mut v, a, "Next", "Next: Edit", ticked > 0, .Open(.Edit))
+    }
+    separator(mut v, a, "line")
+    let heights = shown.map { _i => 34.0f32 }
+    pane(mut v, a, "videos", w + BAR, left_of(h, [TITLE, 24.0, 36.0, LINE, 36.0, 1.0]), heights, .None) { mut v, i, _at => video_row(mut v, a, a.videos[shown[i]], w) }
+}
+
+fn video_row(mut v: ui.View<Msg>, a: State, x: Video, w: f32) {
+    let p = a.palette
+    let safe = a.is_protected(x.id)
+    let dates = std.f32.ceil(v.measure_text("0000-00-00", font(13.5, MONO)))
+    let label = if safe { "Unprotect" } else { "Protect" }
+    let room = w - 26.0 - 10.0 - dates - 10.0 - std.f32.ceil(v.measure_text(label, font(13.5, BODY))) - 20.0 - 10.0 - 6.0
+    if safe { room -= pill_width(mut v, "protected") + 10.0 }
+    if x.private { room -= pill_width(mut v, "private") + 10.0 }
+    beside(mut v, "video-${x.id}", 34.0) { mut v =>
+        check(mut v, a, "Tick ${x.title}", "", a.is_picked(x.id) && !safe, !safe, .Tick(x.id.clone()))
+        one_line(mut v, "date", x.date, dates, 22.0, 13.5, p.dim, MONO)
+        one_line(mut v, "title", x.title, std.f32.max(room, 20.0), 22.0, 15.0, p.text, BODY)
+        if x.private { pill(mut v, "private", p.dim) }
+        if safe { pill(mut v, "protected", p.warn) }
+        press(mut v, a, "protect", Btn { label: label.clone(), small: true, tip: "Protected videos are never changed" }, .Protect(x.id.clone()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit
+// ---------------------------------------------------------------------------
+
+const MODES: [(Mode, str); 4] = [(.FindReplace, "Find and replace"), (.ReplaceAll, "Replace all"), (.AddTop, "Add to top"), (.AddBottom, "Add to bottom")]
+
+fn edit_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    title(mut v, a, "Edit", "Choose what happens to the ticked videos.")
+    beside(mut v, "modes", LINE) { mut v =>
+        for (mode, name) in MODES { press(mut v, a, name, Btn { label: name.clone(), chosen: .Some(a.saved.mode == mode) }, .Mode(mode)) }
+    }
+    let room = left_of(h, [TITLE, 24.0, LINE, 36.0])
+    if a.saved.mode is .FindReplace { rules_editor(mut v, a, w, room) } else { text_editor(mut v, a, w, room) }
+    let why = a.no_preview()
+    beside(mut v, "footer", 36.0) { mut v =>
+        onward(mut v, a, "Preview", "Preview ${count(a.targets().len(), "video")}", why.is_empty(), .Preview)
+        words(mut v, "why", if why.is_empty() { "Nothing is written yet." } else { why }, a.palette.dim)
+    }
+}
+
+/// A box for text with its label. It takes 28 more than the box.
+fn labelled(mut v: ui.View<Msg>, a: State, field: str, label: str, w: f32, l: Layout, at: f32) {
+    v.col("$field-group", ui.Box { w: px(w), gap: 4.0 }) { mut v =>
+        beside(mut v, "head", 24.0) { mut v => strong(mut v, "label", label, a.palette.text) }
+        editor(mut v, a, field, label, w, l, "edit", at)
+    }
+}
+
+fn rules_editor(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let cw = w
+    let bw = (cw - 2.0 * PAD - 12.0) / 2.0
+    let n = a.saved.rules.len()
+    let more = if n > 1 { 24.0 + GAP } else { 0.0f32 }
+    let boxes: Vec<(Layout, Layout)> = []
+    let heights: Vec<f32> = []
+    let caret: Option<f32> = .None
+    let top = 0.0f32
+    for i in 0..n {
+        let find = layout_of(mut v, a, "rule-$i-find", bw, 3)
+        let put = layout_of(mut v, a, "rule-$i-replace", bw, 3)
+        if a.focus == "rule-$i-find" { caret = .Some(top + PAD + 28.0 + find.caret) }
+        if a.focus == "rule-$i-replace" { caret = .Some(top + PAD + 28.0 + put.caret) }
+        let high = 2.0 * PAD + 28.0 + std.f32.max(find.h, put.h) + more + 10.0
+        heights.push(high)
+        top += high
+        boxes.push((find, put))
+    }
+    heights.push(LINE + GAP)
+    heights.push(LINE)
+    pane(mut v, a, "edit", w + BAR, h, heights, caret) { mut v, i, at =>
+        if i == n { press(mut v, a, "add", Btn { label: "Add another rule", before: I_PLUS }, .AddRule) } else if i > n {
+            check(mut v, a, "comments", "Also change my own comments", a.saved.comments, true, .Comments)
+        } else {
+            card(mut v, a, "rule", cw, heights[i] - 10.0) { mut v =>
+                v.row("both", ui.Box { gap: 12.0 }) { mut v =>
+                    labelled(mut v, a, "rule-$i-find", "Find", bw, boxes[i].0, at)
+                    labelled(mut v, a, "rule-$i-replace", "Replace with", bw, boxes[i].1, at)
+                }
+                if n > 1 { small_button(mut v, a, "Remove rule", .RemoveRule(i)) }
+            }
+        }
+    }
+}
+
+fn text_editor(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    let replace = a.saved.mode is .ReplaceAll
+    let cw = w
+    let bw = cw - 2.0 * PAD
+    let (one, two, first, second) = if replace { ("new_description", "new_comment", "New description", "New comment") } else { ("add_description", "add_comment", "Add to descriptions", "Add to my comments") }
+    let top = layout_of(mut v, a, one, bw, 8)
+    let bottom = layout_of(mut v, a, two, bw, 4)
+
+    // The buttons of the templates take as many lines as they need.
+    let widths: Vec<f32> = [std.f32.ceil(v.measure_text("Templates:", font(15.0, BODY)))]
+    for t in a.saved.templates { widths.push(std.f32.ceil(v.measure_text(t.name, font(15.0, BODY))) + 30.0) }
+    widths.push(176.0)
+    widths.push(std.f32.ceil(v.measure_text("Save", font(15.0, BODY))) + 30.0)
+    let lines = flow(widths, 10.0, cw)
+
+    let warned = if replace { 24.0 + GAP } else { 0.0f32 }
+    let listed = lines.len().to_f32() * (LINE + GAP) + 2.0
+    let carded = 2.0 * PAD + 28.0 + top.h + GAP + 28.0 + bottom.h + GAP + 18.0
+    let heights = [warned, listed, carded + 10.0, if replace { 30.0 } else { 0.0 }, 30.0, 20.0].to_vec()
+    let from = warned + listed + PAD + 28.0
+    let caret: Option<f32> = if a.focus == one { .Some(from + top.caret) } else if a.focus == two { .Some(from + top.h + GAP + 28.0 + bottom.caret) } else { .None }
+    let named = !trimmed(a.template_name).is_empty()
+    let count_of = a.saved.templates.len()
+    pane(mut v, a, "edit", w + BAR, h, heights, caret) { mut v, i, at => match i {
+        0 => if replace { one_line(mut v, "warning", "Replace all overwrites the whole text. Empty boxes are left alone.", cw, 24.0, 15.0, p.warn, BODY) }
+        1 => v.col("templates", ui.Box { gap: GAP }) { mut v =>
+            for k in 0..lines.len() {
+                v.row_ix(k, ui.Box { h: px(LINE), gap: 10.0, align: .Center }) { mut v =>
+                    for j in lines[k].0..lines[k].1 {
+                        if j == 0 { words(mut v, "name", "Templates:", p.text) } else if j <= count_of { template_button(mut v, a, j - 1) } else if j == count_of + 1 {
+                            typing(mut v, a, "template", "Template name", a.template_name, 176.0)
+                        } else { press(mut v, a, "save", Btn { label: "Save", enabled: named, tip: "Saving under an existing name updates it" }, .SaveTemplate) }
+                    }
+                }
+            }
+        }
+        2 => card(mut v, a, "texts", cw, carded) { mut v =>
+            labelled(mut v, a, one, first, bw, top, at)
+            labelled(mut v, a, two, second, bw, bottom, at)
+            one_line(mut v, "hint", "Placeholders: {title}  {url}  {date}  {chapters}", bw, 18.0, 12.5, p.dim, BODY)
+        }
+        3 => if replace { check(mut v, a, "chapters", "Keep each video's chapter timestamps", a.saved.keep_chapters, true, .KeepChapters) }
+        4 => check(mut v, a, "missing", "Post the comment on videos where I don't have one", a.saved.post_missing, true, .PostMissing)
+        _ => one_line(mut v, "pin", "YouTube's API can't pin comments, so pin new ones in YouTube.", cw, 20.0, 12.5, p.dim, BODY)
+    } }
+}
+
+fn template_button(mut v: ui.View<Msg>, a: State, i: u64) {
+    v.stack_at("template", i, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        press(mut v, a, "use", Btn { label: a.saved.templates[i].name.clone() }, .UseTemplate(i))
+        let text = "Click to use. Right-click to delete."
+        let shown = if a.tip is .Some(t) { t.text == text } else { false }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+            let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+            match e.kind {
+                .Down { button, .. } => if button is .Right { .Send(.TemplateMenu(.Some((i, x, y)))) } else { .Pass }
+                .Move => if shown { .Pass } else { .Send(.Tip(.Some(Tip { text: text.clone(), x, y }))) }
+                .Leave => .Send(.Tip(.None))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+fn template_box(mut v: ui.View<Msg>, a: State, i: u64, x: f32, y: f32) {
+    cover(mut v, "menu-cover", a.w, a.h, 0.0, .TemplateMenu(.None))
+    floating(mut v, "menu", std.f32.min(x, a.w - 180.0), std.f32.min(y, a.h - 50.0), true) { mut v =>
+        popup(mut v, a, 160.0, .Hug, 5.0) { mut v => press(mut v, a, "delete", Btn { label: "Delete template", bare: true }, .DeleteTemplate(i)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review
+// ---------------------------------------------------------------------------
+
+/// A line under the title of a change.
+enum Said { Text(str, ui.Color), Diff(str, ui.Color), Fold(str, str) }
+
+fn Said.high(s: Said) -> f32 { match s { .Text(_, _) => 22.0, .Diff(_, _) => DIFF_H, .Fold(_, _) => 28.0 } }
+
+/// Breaks text that has letters of one width, which goes without measuring unless there are
+/// others in it.
+fn mono_breaks(mut v: ui.View<Msg>, s: str, w: f32, letter: f32) -> Vec<(u64, u64)> {
+    let b: [u8] = s
+    let f = font(13.5, MONO)
+    if b.any({ c => c > 126 || c < 32 }) { return line_breaks(s, w, { x => v.measure_text(x, f) }) }
+    if s.len.to_f32() * letter <= w { return [(0, s.len)] }
+    line_breaks(s, w, { x => x.len.to_f32() * letter })
+}
+
+/// What there is to say about a change, line by line.
+fn said_of(mut v: ui.View<Msg>, a: State, i: u64, w: f32, letter: f32) -> Vec<Said> {
+    let p = a.palette
+    let x = a.items[i]
+    let out: Vec<Said> = []
+    let f = font(15.0, BODY)
+    let why = x.change.problem() ?? x.note
+    if !why.is_empty() { for (s, e) in line_breaks(why, w, { t => v.measure_text(t, f) }) { out.push(.Text(why[s..e].clone(), p.warn)) } }
+    if x.status is .Failed(e) { for (s, t) in line_breaks(e, w, { t => v.measure_text(t, f) }) { out.push(.Text(e[s..t].clone(), p.bad)) } }
+    a.add_diff(mut v, mut out, "diff-$i", "-", a.diffs[i].0, p.bad, w, letter)
+    a.add_diff(mut v, mut out, "diff-$i", "+", a.diffs[i].1, p.good, w, letter)
+    out
+}
+
+/// One side of a change. Of a long one only the start shows until it is unfolded.
+fn State.add_diff(a: State, mut v: ui.View<Msg>, mut out: Vec<Said>, name: str, sign: str, list: [str], color: ui.Color, w: f32, letter: f32) {
+    let key = "$name$sign"
+    let all = if a.unfolded.contains(key.clone()) { list.len } else { std.num.min(list.len, DIFF_LINES) }
+    for k in 0..list.len {
+        if k == DIFF_LINES { out.push(.Fold(key.clone(), "$sign ${count(list.len - DIFF_LINES, "more line")}")) }
+        if k == all { return }
+        let line = "$sign ${list[k]}"
+        for (s, e) in mono_breaks(mut v, line, w, letter) { out.push(.Diff(line[s..e].clone(), color)) }
+    }
+}
+
+fn review_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    title(mut v, a, "Review", match a.source {
+        .Preview(_) => "Check each change, then apply."
+        .Queue => "Changes still waiting from an earlier run."
+        .Undo => "Applying these puts the old text back."
+    })
+    if a.items.is_empty() {
+        words(mut v, "none", if a.is_busy() { "Working…" } else { "No changes to show. Make a preview on the Edit page." }, p.text)
+        return
+    }
+    let stale = a.is_stale()
+    let ready = a.ready().len()
+    beside(mut v, "act", 36.0) { mut v =>
+        primary(mut v, a, "Apply", "Apply ${count(ready, "change")}", ready > 0 && !stale && a.blocked().is_empty(), .Confirm(true))
+        button(mut v, a, "Select all", !a.is_busy(), .SelectAll(true))
+        button(mut v, a, "Select none", !a.is_busy(), .SelectAll(false))
+        let done = 0u64
+        for x in a.items { if x.status is .Done { done += 1 } }
+        words(mut v, "count", "${count(a.items.len(), "change")} · $done done", p.dim)
+    }
+    let above: Vec<f32> = [TITLE, 24.0, 36.0, 1.0]
+    if stale {
+        one_line(mut v, "stale", "You edited the text since this preview. Preview again.", w, 24.0, 15.0, p.warn, BODY)
+        above.push(24.0)
+    }
+    separator(mut v, a, "line")
+    let cw = w
+    let letter = v.measure_text("0", font(13.5, MONO))
+    let said: Vec<Vec<Said>> = []
+    let heights: Vec<f32> = []
+    for i in 0..a.items.len() {
+        let list = said_of(mut v, a, i, cw - 2.0 * PAD, letter)
+        let high = 2.0 * PAD + 28.0 + 10.0
+        if !list.is_empty() { high += 6.0 }
+        for s in list { high += s.high() }
+        said.push(list)
+        heights.push(high)
+    }
+    pane(mut v, a, "review", w + BAR, left_of(h, above), heights, .None) { mut v, i, _at => change_card(mut v, a, i, cw, heights[i] - 10.0, said[i]) }
+}
+
+fn change_card(mut v: ui.View<Msg>, a: State, i: u64, w: f32, h: f32, said: Vec<Said>) {
+    let p = a.palette
+    let x = a.items[i]
+    let c = x.change
+    let safe = a.is_protected(c.video_id)
+    let done = x.status is .Done
+    let can = !a.is_busy() && !done && !safe && c.problem() is .None
+    let room = w - 2.0 * PAD - 26.0 - 10.0 - pill_width(mut v, c.kind.name()) - 10.0
+    if done { room -= pill_width(mut v, "done") + 10.0 }
+    if safe { room -= pill_width(mut v, "protected") + 10.0 }
+    card(mut v, a, "change", w, h) { mut v =>
+        v.col("in", ui.Box {}) { mut v =>
+            beside(mut v, "head", 28.0) { mut v =>
+                check(mut v, a, "Select ${c.title}", "", x.selected, can, .Select(i))
+                pill(mut v, c.kind.name(), if c.kind is .DeleteComment { p.bad } else { p.accent })
+                if done { pill(mut v, "done", p.good) }
+                if safe { pill(mut v, "protected", p.warn) }
+                link(mut v, a, "title", c.title, room, "https://youtu.be/${c.video_id}")
+            }
+            if !said.is_empty() { gap(mut v, "gap", 6.0) }
+            for k in 0..said.len() {
+                v.stack_ix(k, ui.Box { w: px(w - 2.0 * PAD), h: px(said[k].high()) }) { mut v => match said[k] {
+                    .Text(s, color) => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w: w - PAD, h: 22.0 }, 15.0, color, BODY, .Left)
+                    .Diff(s, color) => draw_text(mut v, s, ui.Rect { x: 0.0, y: 0.0, w: w - PAD, h: DIFF_H }, 13.5, color, MONO, .Left)
+                    .Fold(key, label) => fold(mut v, a, key, label)
+                } }
+            }
+        }
+    }
+}
+
+fn confirm_box(mut v: ui.View<Msg>, a: State) {
+    let p = a.palette
+    let ready = a.ready()
+    let deletes = ready.filter({ i => a.items[i].change.kind is .DeleteComment }).len()
+    let all = if a.source is .Preview(j) { j.mode is .ReplaceAll } else { false }
+    cover(mut v, "confirm-cover", a.w, a.h, 0.45, .Confirm(false))
+    floating(mut v, "confirm", (a.w - 460.0) / 2.0, a.h * 0.3, true) { mut v =>
+        popup(mut v, a, 460.0, .Hug, 20.0) { mut v =>
+            label_of(mut v, "title", "Write ${count(ready.len(), "change")} to YouTube?", 24.0, p.text, BOLD)
+            v.describe_heading()
+            wrapped(mut v, "cost", "About ${ready.len() * WRITE_COST} quota units. The daily limit is usually 10,000; whatever doesn't fit stays queued under History.", p.text)
+            if deletes > 0 { wrapped(mut v, "deletes", "This deletes ${count(deletes, "comment")}.", p.bad) }
+            if all { wrapped(mut v, "all", "Replace all overwrites each ticked text completely.", p.warn) }
+            wrapped(mut v, "undo", "You can undo from the History page.", p.text)
+            gap(mut v, "gap", 4.0)
+            beside(mut v, "buttons", 36.0) { mut v =>
+                primary(mut v, a, "Apply", "Apply", true, .Apply)
+                button(mut v, a, "Cancel", true, .Confirm(false))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Link check
+// ---------------------------------------------------------------------------
+
+fn links_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    title(mut v, a, "Link check", "Finds dead links in the descriptions of your ticked videos.")
+    beside(mut v, "act", 36.0) { mut v =>
+        primary(mut v, a, "Check", "Check links", !a.is_busy() && !a.targets().is_empty(), .CheckLinks)
+        if a.videos.is_empty() { words(mut v, "why", "Load your videos first.", p.dim) }
+    }
+    let cw = w
+    let inner = cw - 2.0 * PAD
+    let f = font(15.0, BODY)
+    // An address may be longer than a line.
+    let urls: Vec<Vec<(u64, u64)>> = []
+    let heights: Vec<f32> = []
+    for l in a.links {
+        let broken = line_breaks(l.url, inner - 120.0, { t => v.measure_text(t, f) })
+        let videos = if a.unfolded.contains("link-${l.url}") { l.videos.len().to_f32() * 24.0 } else { 0.0 }
+        heights.push(2.0 * PAD + broken.len().to_f32() * 22.0 + 30.0 + 26.0 + videos + 10.0)
+        urls.push(broken)
+    }
+    pane(mut v, a, "links", w + BAR, left_of(h, [TITLE, 24.0, 36.0]), heights, .None) { mut v, i, _at =>
+        let l = a.links[i]
+        let (name, color) = match l.health { .Broken => ("broken", p.bad), .Unsure => ("check by hand", p.warn), .Fine => ("ok", p.good) }
+        card(mut v, a, "link", cw, heights[i] - 10.0) { mut v =>
+            v.col("in", ui.Box {}) { mut v =>
+                v.row("head", ui.Box { gap: 10.0 }) { mut v =>
+                    pill(mut v, name, color)
+                    v.col("url", ui.Box {}) { mut v => for k in 0..urls[i].len() { link(mut v, a, "part-$k", l.url[urls[i][k].0..urls[i][k].1], inner - 118.0, l.url) } }
+                }
+                beside(mut v, "detail", 30.0) { mut v =>
+                    label_of(mut v, "text", l.detail, 12.5, p.dim, BODY)
+                    if !(l.health is .Fine) { small_button(mut v, a, "Replace…", .Fix(l.url.clone())) }
+                }
+                let key = "link-${l.url}"
+                v.stack("fold", ui.Box { h: px(26.0) }) { mut v => fold(mut v, a, key, "In ${count(l.videos.len(), "video")}") }
+                if a.unfolded.contains(key.clone()) {
+                    for (id, video) in l.videos {
+                        v.row("in-$id", ui.Box { h: px(24.0), pad: ui.Insets.xy(22.0, 0.0) }) { mut v => link(mut v, a, "video", video, inner - 44.0, "https://youtu.be/$id") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+fn history_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    let cw = w
+    let idle = !a.is_busy()
+    title(mut v, a, "History", "Resume waiting changes or undo earlier runs.")
+    // First what waits, then a line if there was nothing yet, then the runs.
+    let waits = 2.0 * PAD + 24.0 + GAP + LINE
+    let heights: Vec<f32> = [if a.queue.is_empty() { 0.0 } else { waits + 10.0 }, if a.backups.is_empty() { 24.0 } else { 0.0 }]
+    for _b in a.backups { heights.push(2.0 * PAD + LINE + 10.0) }
+    pane(mut v, a, "history", w + BAR, left_of(h, [TITLE, 24.0]), heights, .None) { mut v, i, _at =>
+        if i == 0 {
+            if a.queue.is_empty() { return }
+            card(mut v, a, "queue", cw, waits) { mut v =>
+                beside(mut v, "head", 24.0) { mut v => strong(mut v, "text", "${count(a.queue.len(), "change")} waiting", p.text) }
+                beside(mut v, "buttons", LINE) { mut v =>
+                    button(mut v, a, "Review and resume", idle, .Resume)
+                    button(mut v, a, "Discard", idle, .Discard)
+                }
+            }
+        } else if i == 1 {
+            if a.backups.is_empty() { words(mut v, "none", "No runs yet.", p.dim) }
+        } else {
+            let b = a.backups[i - 2]
+            card(mut v, a, "run", cw, 2.0 * PAD + LINE) { mut v =>
+                beside(mut v, "line", LINE) { mut v =>
+                    strong(mut v, "time", date_time(b.time), p.text)
+                    words(mut v, "count", count(b.count, "change"), p.dim)
+                    v.space()
+                    button(mut v, a, "Undo this run", idle, .Undo(b.path.clone()))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+fn settings_page(mut v: ui.View<Msg>, a: State, w: f32, h: f32) {
+    let p = a.palette
+    let cw = w
+    let inner = cw - 2.0 * PAD
+    let idle = !a.is_busy()
+    title(mut v, a, "Settings", "Google sign-in, colors and about.")
+    let widths = TINTS.to_vec().map { t => std.f32.ceil(v.measure_text(t.1, font(15.0, BODY))) + MARK + 18.0 }
+    let lines = flow(widths, 10.0, inner)
+    let secret = 2.0 * PAD + 24.0 + 24.0 + LINE + 2.0 * GAP + (if a.has_secret { LINE + GAP } else { 0.0 })
+    let colors = 2.0 * PAD + 24.0 + LINE + GAP + lines.len().to_f32() * LINE + GAP
+    let about = 2.0 * PAD + 56.0
+    let version = 24.0f32
+    pane(mut v, a, "settings", w + BAR, left_of(h, [TITLE, 24.0]), [secret + 10.0, colors + 10.0, about + 10.0, version], .None) { mut v, i, _at => match i {
+        0 => card(mut v, a, "secret", cw, secret) { mut v =>
+            beside(mut v, "head", 24.0) { mut v =>
+                strong(mut v, "text", "Google secret", p.text)
+                if a.has_secret { pill(mut v, "added", p.good) }
+            }
+            one_line(mut v, "what", "The client_secret JSON you downloaded from Google Cloud.", inner, 24.0, 15.0, p.text, BODY)
+            beside(mut v, "add", LINE) { mut v =>
+                button(mut v, a, "Choose file…", idle, .Choose)
+                words(mut v, "or", "or", p.text)
+                typing(mut v, a, "secret", "/path/to/client_secret.json", a.secret_path, std.f32.min(376.0, inner - 260.0))
+                button(mut v, a, "Add", idle && !trimmed(a.secret_path).is_empty(), .AddSecret)
+            }
+            if a.has_secret { button(mut v, a, "Sign out", idle, .SignOut) }
+        }
+        1 => card(mut v, a, "colors", cw, colors) { mut v =>
+            beside(mut v, "head", 24.0) { mut v => strong(mut v, "text", "Colors", p.text) }
+            v.col("tints", ui.Box {}) { mut v =>
+                for k in 0..lines.len() {
+                    v.row_ix(k, ui.Box { h: px(LINE), gap: 10.0, align: .Center }) { mut v =>
+                        for j in lines[k].0..lines[k].1 {
+                            let (tint, name) = TINTS[j]
+                            radio(mut v, a, name, a.look.tint == tint, .Look(Look { tint, ..a.look }))
+                        }
+                    }
+                }
+            }
+            saturation(mut v, a)
+        }
+        2 => card(mut v, a, "about", cw, about) { mut v =>
+            v.row("line", ui.Box { h: px(56.0), gap: 16.0, align: .Center }) { mut v =>
+                if a.logo is .Some(i) {
+                    v.stack("logo", ui.Box { w: px(56.0), h: px(56.0) }) { mut v => v.image("image", ui.Size { w: 56.0, h: 56.0 }, i.1) }
+                    v.on_click(.Browse(CHANNEL_URL.clone()))
+                    v.describe_label("The Linux IT Guy on YouTube")
+                    tip(mut v, a, CHANNEL_URL)
+                }
+                v.col("text", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    strong(mut v, "name", "The Linux IT Guy", p.text)
+                    link(mut v, a, "channel", "Watch on YouTube: @TheLinuxITGuy", inner - 80.0, CHANNEL_URL)
+                }
+            }
+        }
+        _ => one_line(mut v, "version", "$APP_NAME $VERSION, built in Blood", cw, 20.0, 12.5, p.dim, BODY)
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Over the page
+// ---------------------------------------------------------------------------
+
+fn log_box(mut v: ui.View<Msg>, a: State) {
+    let w = 520.0f32
+    let inner = w - 24.0
+    let letter = v.measure_text("0", font(13.5, MONO))
+    let lines: Vec<str> = []
+    for l in a.log { for (s, e) in mono_breaks(mut v, l, inner - BAR, letter) { lines.push(l[s..e].clone()) } }
+    let h = std.f32.clamp(lines.len().to_f32() * DIFF_H, DIFF_H, 320.0)
+    let heights = lines.map { _l => DIFF_H }
+    cover(mut v, "log-cover", a.w, a.h, 0.0, .Log(false))
+    floating(mut v, "log", a.w - w - 8.0, a.h - STATUS_H - h - LINE - GAP - 24.0 - 4.0, true) { mut v =>
+        popup(mut v, a, w, .Hug, 12.0) { mut v =>
+            button(mut v, a, "Copy all", !a.log.is_empty(), .Copy(std.text.join(a.log, "\n")))
+            pane(mut v, a, "log", inner, h, heights, .None) { mut v, i, _at => draw_text(mut v, lines[i], ui.Rect { x: 0.0, y: 0.0, w: inner, h: DIFF_H }, 13.5, a.palette.text, MONO, .Left) }
+        }
+    }
+}
+
+/// Whether it is time to show what the pointer is over.
+fn State.shows_tip(a: State) -> bool {
+    if a.tip is .Some(t) { a.now - std.num.min(t.since, a.now) >= 350000000 && !a.confirm && !a.log_open && a.template_menu is .None } else { false }
+}
+
+fn tip_box(mut v: ui.View<Msg>, a: State, t: Tip) {
+    if !a.shows_tip() { return }
+    let p = a.palette
+    let w = std.f32.min(std.f32.ceil(v.measure_text(t.text, font(13.0, BODY))) + 20.0, 520.0)
+    let y = if t.y + 50.0 > a.h { t.y - 38.0 } else { t.y + 22.0 }
+    let style = v.style(ui.Style { radius: 6.0, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line) })
+    floating(mut v, "tip", std.f32.min(t.x + 8.0, a.w - w - 6.0), y, false) { mut v =>
+        v.stack("box", ui.Box { w: px(w), h: px(28.0), style }) { mut v => draw_text(mut v, t.text, ui.Rect { x: 9.0, y: 0.0, w: w - 12.0, h: 28.0 }, 13.0, p.text, BODY, .Left) }
+    }
+}

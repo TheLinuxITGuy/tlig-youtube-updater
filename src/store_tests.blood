@@ -1,0 +1,75 @@
+namespace tlig
+
+test "dates" {
+    assert date_time(0) == "1970-01-01 00:00 UTC"
+    assert date_time(951827696000) == "2000-02-29 12:34 UTC"
+}
+
+test "older settings still load" {
+    let old = Saved.parse("{\"rules\":[],\"protected\":[\"x\"],\"replace_all\":true}")?
+    assert old.protected == ["x"]
+    assert old.keep_chapters && old.comments && old.rules.is_empty()
+}
+
+test "settings of the Rust version load and are written the same way" {
+    let text = """
+        {
+          "mode": "AddTop",
+          "rules": [
+            {
+              "find": "a",
+              "replace": "é \\"b\\"\\n"
+            }
+          ],
+          "comments": false,
+          "new_description": "",
+          "new_comment": "",
+          "add_description": "{title}",
+          "add_comment": "",
+          "keep_chapters": true,
+          "post_missing": true,
+          "templates": [],
+          "protected": [
+            "id"
+          ]
+        }
+        """
+    let s = Saved.parse(text)?
+    assert s.mode is .AddTop && s.rules[0].replace == "é \"b\"\n"
+    assert pretty(std.json.encode(s)) == text
+    assert s.job().description == "{title}" && s.job().post_missing
+}
+
+test "damaged settings are a failure and not a fresh start" {
+    provide { std.sys.MemFs } {
+        assert Saved.load("/c")? == Saved {}
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write("/c/rules.json", "{\"protected\": 5}".into_bytes().into_vec())?
+        assert (try Saved.load("/c")) is .Err(_)
+        std.sys.Fs.write("/c/rules.json", "{".into_bytes().into_vec())?
+        assert (try Saved.load("/c")) is .Err(_)
+    }
+}
+
+test "the queue and backups survive on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("tlig") { tmp =>
+            let dir = join(tmp, "new/folder")
+            let c = Change { kind: .Comment, id: "c", video_id: "v", title: "T", before: "a", after: "b" }
+            save_queue(dir, [c.clone()])?
+            assert load_queue(dir)? == [c.clone()]
+            assert std.sys.Fs.stat(join(dir, "queue.json"))?.mode & 0o777 == 0o600
+            save_queue(dir, [])?
+            assert load_queue(dir)?.is_empty() && !is_file(join(dir, "queue.json"))
+            std.sys.Fs.write(join(dir, "queue.json"), "[{]".into_bytes().into_vec())?
+            assert (try load_queue(dir)) is .Err(_)
+            assert is_file(join(dir, "queue.damaged"))
+            // Names in seconds are from older versions.
+            save_changes(join(dir, "backup-1700000000.json"), [c.clone()])?
+            save_changes(Backup.new(dir, 1800000000000).path, [c.clone(), c.clone()])?
+            let all = backups(dir)
+            assert all.len() == 2
+            assert all[0].count == 2 && all[1].time == 1700000000000
+        }?
+    }
+}

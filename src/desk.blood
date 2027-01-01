@@ -1,0 +1,148 @@
+/// What the window and the threads behind it share, and the work that those threads do. The
+/// window's own thread never waits for anything.
+namespace tlig
+
+/// One change on the Review page.
+@derive(Eq, Show)
+pub struct Item {
+    change: Change
+    selected: bool = true
+    /// Why it starts unticked.
+    note: str = ""
+    status: Status = .Waiting
+}
+
+@derive(Eq, Show)
+pub enum Status { Waiting, Done, Failed(str) }
+
+/// What a thread tells the window.
+@derive(Eq, Show)
+pub enum Event {
+    Log(str)
+    Videos(Vec<Video>)
+    Preview(Vec<Item>)
+    /// The place of a change in the list; the id is that of a comment that was posted.
+    Written { item: u64, result: Result<Option<str>, str> }
+    Links(Vec<Link>)
+    /// Done so far, and the total.
+    Progress { done: u64, total: u64 }
+    /// The file that the user chose.
+    Secret(str)
+    /// The work that kept the program busy has ended.
+    Finished
+}
+
+/// Something that takes a while.
+pub enum Work {
+    Load
+    Preview { job: Job, ids: Vec<str> }
+    /// The changes to write, each with its place in the list.
+    Write(Vec<(u64, Change)>)
+    CheckLinks(Vec<Link>)
+    Choose
+}
+
+pub struct Desk {
+    vars: Vars
+    /// Work that no thread has started yet.
+    todo: std.sync.Shared<std.sync.Mutex<Vec<Work>>>
+    events: std.sync.Shared<std.sync.Mutex<Vec<Event>>>
+    stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn Desk.new(vars: Vars) -> Desk {
+    Desk { vars: vars.clone(), todo: std.sync.Shared.new_mutex<Vec<Work>>([]), events: std.sync.Shared.new_mutex<Vec<Event>>([]), stop: std.sync.Shared.new_atomic<u64>(0) }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { todo, events, stop, .. } = move d
+    std.sync.Shared.release_mutex(move todo)
+    std.sync.Shared.release_mutex(move events)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub fn Desk.tell(d: Desk, e: Event) { std.sync.Shared.with_mutex(d.events, { mut v => v.push(e.clone()) }) }
+pub fn Desk.log(d: Desk, line: str) { d.tell(.Log(line.clone())) }
+/// What was told since the last time.
+pub fn Desk.news(d: Desk) -> Vec<Event> { std.sync.Shared.with_mutex(d.events, { mut v => std.mem.take(mut v) }) }
+/// Whether the user pressed Stop.
+pub fn Desk.stopped(d: Desk) -> bool { d.stop.with { s => s.load(.Relaxed) != 0 } }
+pub fn Desk.set_stop(d: Desk, on: bool) { d.stop.with { s => s.store(if on { 1 } else { 0 }, .Relaxed) } }
+
+/// What work may use.
+pub bundle WorkHost = { Host, SignInHost, std.tasks.Tasks }
+
+/// Does the next work, on a thread of its own.
+pub fn work(d: Desk) needs { WorkHost } {
+    let .Some(w) = std.sync.Shared.with_mutex(d.todo, { mut v => v.try_remove(0) }) else { return }
+    let r = try do_work(d, w)
+    if r is .Err(e) { d.log("⚠ ${e.message}") }
+    // Choosing a file doesn't keep anything else waiting.
+    if !(w is .Choose) { d.tell(.Finished) }
+}
+
+fn do_work(d: Desk, w: Work) needs { WorkHost } fails { Failure } {
+    match w {
+        .Load => {
+            let videos = Client.sign_in(d)?.videos()?
+            d.log("Loaded ${videos.len()} videos.")
+            d.tell(.Videos(videos))
+        }
+        .Preview { job, ids } => d.tell(.Preview(preview(Client.sign_in(d)?, d, job, ids)?))
+        .Write(list) => write_all(Client.sign_in(d)?, d, list)?
+        .CheckLinks(list) => {
+            let checked = check_all(list, d)
+            d.log("Checked ${checked.len()} of ${list.len()} links, ${checked.filter({ l => l.health is .Broken }).len()} broken.")
+            d.tell(.Links(checked))
+        }
+        .Choose => {
+            let path = choose_secret()?
+            if !path.is_empty() { d.tell(.Secret(path)) }
+        }
+    }
+}
+
+/// What a job would change in these videos.
+pub fn preview(c: Client, d: Desk, job: Job, ids: [str]) -> Vec<Item> needs { Web } fails { Failure } {
+    let channel = if job.comments() { c.channel()?.0 } else { "" }
+    // Read the text again, so the preview shows what is there now.
+    let videos = c.details(ids)?
+    let items: Vec<Item> = []
+    for n in 0..videos.len() {
+        let video = videos[n]
+        d.tell(.Progress { done: n, total: videos.len() })
+        if d.stopped() { fail Failure { message: "Preview stopped" } }
+        let after = job.result(.Description, video.description, video)
+        if Change.new(.Description, video.id, video, video.description, after) is .Some(change) { items.push(Item { change }) }
+        if !job.comments() { continue }
+        match (try c.comment_changes(channel, video, job)) {
+            .Ok(found) => items.append_cloned(found)
+            .Err(e) => {
+                if verdict(e.message) is .Stop { fail e.clone() }
+                d.log("⚠ Comments on \"${video.title}\": ${e.message}")
+            }
+        }
+    }
+    d.log("Preview ready: ${items.len()} change(s).")
+    items
+}
+
+pub fn write_all(c: Client, d: Desk, list: [(u64, Change)]) needs { Web } fails { Failure } {
+    let (channel, _) = c.channel()?
+    for n in 0..list.len {
+        let (item, change) = list[n].clone()
+        d.tell(.Progress { done: n, total: list.len })
+        if d.stopped() { fail Failure { message: "Stopped. The rest is queued under History." } }
+        match (try c.write(channel, change)) {
+            .Ok(id) => d.tell(.Written { item, result: .Ok(id.clone()) })
+            .Err(e) => {
+                if verdict(e.message) is .Stop {
+                    let why = if e.message.contains("quotaExceeded") { "Daily quota used up. It resets at midnight Pacific time." } else { e.message.clone() }
+                    fail Failure { message: "$why The rest is queued under History." }
+                }
+                d.tell(.Written { item, result: .Err(e.message.clone()) })
+            }
+        }
+    }
+    d.log("Finished.")
+}

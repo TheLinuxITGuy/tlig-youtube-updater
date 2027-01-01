@@ -1,0 +1,89 @@
+namespace tlig
+
+/// Types into the box for new descriptions.
+fn typed(strokes: Vec<Stroke>) -> (State, str) {
+    let a = State.new()
+    for s in strokes { a.update(.Edit { field: "new_description", stroke: s.clone() }) }
+    let text = a.text("new_description")
+    (a, text)
+}
+
+fn letters(s: str) -> f32 {
+    let (n, i) = (0.0f32, 0u64)
+    while i < s.len { i = s.next_grapheme(i); n += 1.0 }
+    n
+}
+
+/// The lines of a text in which every letter is one wide.
+fn lines(s: str, w: f32) -> Vec<str> { line_breaks(s, w, { x => letters(x) }).map { r => s[r.0..r.1].clone() } }
+
+test "lines break between words" {
+    assert lines("", 10.0) == [""]
+    assert lines("one two three", 8.0) == ["one two ", "three"]
+    assert lines("one\n\ntwo\n", 8.0) == ["one", "", "two", ""]
+    // Spaces may stick out, so that no line starts with one.
+    assert lines("12345678   9", 8.0) == ["12345678   ", "9"]
+}
+
+test "words that are too long break anywhere" {
+    assert lines("see https://example.com/", 10.0) == ["see ", "https://ex", "ample.com/"]
+    assert lines("ééééé", 2.0) == ["éé", "éé", "é"]
+}
+
+test "typing goes where the caret is and replaces what is selected" {
+    let (_, text) = typed([.Insert("a"), .Insert("c"), .Step { unit: .Grapheme, right: false, extend: false }, .Insert("b")])
+    assert text == "abc"
+    let (_, all) = typed([.Insert("one two"), .All, .Insert("x")])
+    assert all == "x"
+    let (_, word) = typed([.Insert("one two"), .Word(1), .Insert("1")])
+    assert word == "1 two"
+    let (_, lines) = typed([.Insert("a\r\nb\rc")])
+    assert lines == "a\nb\nc"
+}
+
+test "deleting takes whole characters, words or what is selected" {
+    let (_, one) = typed([.Insert("aé"), .Delete { unit: .Grapheme, right: false }])
+    assert one == "a"
+    let (_, word) = typed([.Insert("one two"), .Delete { unit: .Word, right: false }])
+    assert word == "one "
+    let (_, part) = typed([.Insert("abcd"), .Range { from: 1, to: 3 }, .Delete { unit: .Word, right: true }])
+    assert part == "ad"
+    let (_, line) = typed([.Insert("abcd"), .Place { at: 2, extend: false, goal: .None }, .DeleteTo(0)])
+    assert line == "cd"
+}
+
+test "undo takes back a stretch of typing, and redo puts it back" {
+    let (a, _) = typed([.Insert("a"), .Insert("b"), .Insert("\n"), .Insert("c")])
+    let undo = Msg.Edit { field: "new_description", stroke: .Undo }
+    a.update(undo)
+    assert a.saved.new_description == "ab\n"
+    a.update(undo)
+    a.update(undo)
+    assert a.saved.new_description == ""
+    a.update(undo)
+    a.update(.Edit { field: "new_description", stroke: .Redo })
+    assert a.saved.new_description == "ab"
+    // Typing something else forgets what could be put back.
+    a.update(.Edit { field: "new_description", stroke: .Insert("!") })
+    a.update(.Edit { field: "new_description", stroke: .Redo })
+    assert a.saved.new_description == "ab!"
+}
+
+test "copying and cutting ask for the clipboard" {
+    let (a, text) = typed([.Insert("abcd"), .Copy, .Range { from: 1, to: 3 }, .Copy, .Cut])
+    assert text == "ad"
+    let copied: Vec<str> = []
+    for m in a.asks { if m is .Copy(t) { copied.push(t.clone()) } }
+    // With nothing selected there is nothing to copy.
+    assert copied == ["bc", "bc"]
+}
+
+test "a page follows the caret until someone scrolls" {
+    let (a, _) = typed([.Insert("x")])
+    assert offset_of(a, "edit", 100.0, 1000.0, .Some(500.0)) == 500.0 + EDIT_LINE + 8.0 - 100.0
+    assert offset_of(a, "edit", 100.0, 1000.0, .Some(20.0)) == 0.0
+    a.update(.Scroll { pane: "edit", to: 30.0 })
+    assert offset_of(a, "edit", 100.0, 1000.0, .Some(500.0)) == 30.0
+    a.update(.Scroll { pane: "edit", to: 5000.0 })
+    assert offset_of(a, "edit", 100.0, 1000.0, .None) == 900.0
+}

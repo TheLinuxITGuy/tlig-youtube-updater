@@ -1,0 +1,375 @@
+/// A box for text with several lines. The library only has fields for one line, so this one does
+/// its own line breaks, caret, selection and undo.
+namespace tlig
+
+/// Where the caret is in a text, and what was there before.
+pub struct Cursor {
+    at: u64 = 0
+    /// The other end of the selection.
+    anchor: u64 = 0
+    /// How far to the right the caret wants to be while it goes up and down.
+    goal: Option<f32> = .None
+    undo: Vec<(str, u64)> = []
+    redo: Vec<(str, u64)> = []
+    /// Whether the last thing was typing, which is undone in one go.
+    typing: bool = false
+}
+
+const MOST_UNDO: u64 = 200
+
+/// Something that happens to the text or its caret.
+pub enum Stroke {
+    Insert(str)
+    Delete { unit: ui.CaretUnit, right: bool }
+    /// Deletes from the caret to here, for the start or end of a line on the screen.
+    DeleteTo(u64)
+    Step { unit: ui.CaretUnit, right: bool, extend: bool }
+    Place { at: u64, extend: bool, goal: Option<f32> }
+    /// Selects the word that is here.
+    Word(u64)
+    /// Selects this part.
+    Range { from: u64, to: u64 }
+    All
+    Copy
+    Cut
+    Undo
+    Redo
+}
+
+pub fn Cursor.range(c: Cursor) -> (u64, u64) { (std.num.min(c.at, c.anchor), std.num.max(c.at, c.anchor)) }
+
+pub fn State.cursor(a: State, field: str) -> Cursor {
+    let c = a.cursors.get_cloned_str(field) ?? Cursor {}
+    let text = a.text(field)
+    // The text may have changed in another way.
+    c.at = ui.edit_snap(text, 0, text.len, c.at)
+    c.anchor = ui.edit_snap(text, 0, text.len, c.anchor)
+    c
+}
+
+/// Puts another text in a box, as if it was typed there.
+pub fn State.replace_text(mut a: State, field: str, text: str) {
+    a.stroke(field, .All)
+    a.stroke(field, .Insert(text.clone()))
+    a.follow = false
+}
+
+pub fn State.stroke(mut a: State, field: str, s: Stroke) {
+    let text = a.text(field)
+    let c = a.cursor(field)
+    let (from, to) = c.range()
+    a.follow = true
+    let typed = false
+    // What to put instead of the selection, or of the part from the caret to `cut_to`.
+    let put: Option<(u64, u64, str)> = .None
+    match s {
+        .Insert(new) => {
+            let plain = new.replace("\r\n", "\n").replace("\r", "\n")
+            typed = plain.len <= 4 && plain != "\n"
+            if from == to && plain.is_empty() { return }
+            put = .Some((from, to, plain))
+        }
+        .Delete { unit, right } => {
+            if from < to { put = .Some((from, to, "")) } else {
+                let other = ui.edit_step(text, 0, text.len, c.at, right, unit)
+                put = .Some((std.num.min(c.at, other), std.num.max(c.at, other), ""))
+            }
+        }
+        .DeleteTo(other) => put = .Some(if from < to { (from, to, "") } else { (std.num.min(c.at, other), std.num.max(c.at, other), "") })
+        .Step { unit, right, extend } => {
+            // Without Shift, the first step only goes to the end of the selection.
+            c.at = if from < to && !extend && unit is .Grapheme { if right { to } else { from } } else { ui.edit_step(text, 0, text.len, c.at, right, unit) }
+            if !extend { c.anchor = c.at }
+            c.goal = .None
+        }
+        .Place { at, extend, goal } => {
+            c.at = ui.edit_snap(text, 0, text.len, at)
+            if !extend { c.anchor = c.at }
+            c.goal = goal
+        }
+        .Word(at) => {
+            let (f, t) = ui.edit_run(text, 0, text.len, at)
+            c.anchor = f
+            c.at = t
+        }
+        .Range { from: f, to: t } => { c.anchor = f; c.at = t }
+        .All => { c.anchor = 0; c.at = text.len }
+        .Copy => { if from < to { a.asks.push(.Copy(text[from..to].clone())) }; return }
+        .Cut => {
+            if from == to { return }
+            a.asks.push(.Copy(text[from..to].clone()))
+            put = .Some((from, to, ""))
+        }
+        .Undo => {
+            if c.undo.try_pop() is .Some((old, at)) {
+                c.redo.push((text.clone(), c.at))
+                a.set_text(field, old)
+                c.at = at
+                c.anchor = at
+            }
+        }
+        .Redo => {
+            if c.redo.try_pop() is .Some((new, at)) {
+                c.undo.push((text.clone(), c.at))
+                a.set_text(field, new)
+                c.at = at
+                c.anchor = at
+            }
+        }
+    }
+    if put is .Some((f, t, new)) {
+        if f == t && new.is_empty() { return }
+        if !(typed && c.typing) {
+            if c.undo.len() == MOST_UNDO { let _ = c.undo.try_remove(0) }
+            c.undo.push((text.clone(), c.at))
+        }
+        c.redo = []
+        a.set_text(field, "${text[0..f]}$new${text[t..text.len]}")
+        c.at = f + new.len
+        c.anchor = c.at
+        c.goal = .None
+    }
+    c.typing = typed
+    a.cursors.insert(field.clone(), c)
+}
+
+// ---------------------------------------------------------------------------
+// Line breaks
+// ---------------------------------------------------------------------------
+
+/// Where a text is broken so that each line is at most `w` wide: the start and end of each line.
+/// `wide` measures a piece of it. There is always at least one line.
+pub fn line_breaks(s: str, w: f32, wide: (str) -> f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let b: [u8] = s
+    let line = 0u64
+    let x = 0.0f32
+    let at = 0u64
+    while at < s.len {
+        if b[at] == '\n' {
+            out.push((line, at))
+            at += 1
+            line = at
+            x = 0.0
+            continue
+        }
+        // A word with the spaces after it. Those may stick out.
+        let end = at
+        while end < s.len && b[end] != ' ' && b[end] != '\n' { end += 1 }
+        let word = wide(s[at..end].clone())
+        let next = end
+        while next < s.len && b[next] == ' ' { next += 1 }
+        if x + word > w && at > line {
+            out.push((line, at))
+            line = at
+            x = 0.0
+        }
+        if word > w {
+            // Too long for any line, such as an address: it breaks anywhere.
+            let i = at
+            while i < end {
+                let step = s.next_grapheme(i)
+                let cw = wide(s[i..step].clone())
+                if x + cw > w && i > line {
+                    out.push((line, i))
+                    line = i
+                    x = 0.0
+                }
+                x += cw
+                i = step
+            }
+        } else { x += word }
+        if next > end { x += wide(" ") * (next - end).to_f32() }
+        at = next
+    }
+    out.push((line, s.len))
+    out
+}
+
+/// Each place in a line where the caret can be, with how far to the right it is.
+fn stops_of(mut v: ui.View<Msg>, s: str, from: u64, to: u64, f: ui.Font) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = [(from, 0.0)]
+    let b: [u8] = s
+    let x = 0.0f32
+    let at = from
+    while at < to {
+        let end = at
+        while end < to && b[end] != ' ' { end += 1 }
+        if end == at { end += 1 }
+        // Letters influence each other, so the word as a whole says how wide it is.
+        let word = v.measure_text(s[at..end], f)
+        let sum = 0.0f32
+        let i = at
+        while i < end { let step = s.next_grapheme(i); sum += v.measure_text(s[i..step], f); i = step }
+        let k = if sum > 0.0 { word / sum } else { 1.0 }
+        let along = 0.0f32
+        i = at
+        while i < end {
+            let step = s.next_grapheme(i)
+            along += v.measure_text(s[i..step], f) * k
+            out.push((step, x + along))
+            i = step
+        }
+        x += word
+        at = end
+    }
+    out
+}
+
+/// The line that the caret is in.
+fn line_with(lines: [(u64, u64)], at: u64) -> u64 {
+    let i = lines.len - 1
+    while i > 0 && lines[i].0 > at { i -= 1 }
+    i
+}
+
+/// The place in a line that is closest to `x`.
+fn nearest(stops: [(u64, f32)], x: f32) -> u64 {
+    let best = stops[0]
+    for s in stops { if std.f32.abs(s.1 - x) < std.f32.abs(best.1 - x) { best = s } }
+    best.0
+}
+
+// ---------------------------------------------------------------------------
+// The box
+// ---------------------------------------------------------------------------
+
+const EDIT_SIZE: f32 = 15.0
+pub const EDIT_LINE: f32 = 20.0
+const EDIT_PAD: f32 = 8.0
+
+/// What a key does to a text, without moving the page first.
+struct Does { still: Msg, field: str }
+
+fn Does.it(d: Does, s: Stroke) -> ui.Reply<Msg> { .Send(.All([d.still.clone(), .Edit { field: d.field.clone(), stroke: s.clone() }])) }
+
+/// How a text is laid out in a box of width `w`.
+pub struct Layout {
+    lines: Vec<(u64, u64)>
+    h: f32
+    /// Where the caret is from top to bottom.
+    caret: f32
+}
+
+pub fn layout_of(mut v: ui.View<Msg>, a: State, field: str, w: f32, rows: u64) -> Layout {
+    let f = font(EDIT_SIZE, BODY)
+    let lines = line_breaks(a.text(field), w - 2.0 * EDIT_PAD - 2.0, { s => v.measure_text(s, f) })
+    let caret = EDIT_PAD + line_with(lines, a.cursor(field).at).to_f32() * EDIT_LINE
+    let h = std.num.max(lines.len(), rows).to_f32() * EDIT_LINE + 2.0 * EDIT_PAD
+    Layout { lines, h, caret }
+}
+
+/// The box itself. It is as high as its text needs. `page` is what scrolls around it and `at` how
+/// far that is: whatever is typed starts from there, so that the page only moves if it has to.
+pub fn editor(mut v: ui.View<Msg>, a: State, field: str, label: str, w: f32, l: Layout, page: str, at: f32) {
+    let p = a.palette
+    let f = font(EDIT_SIZE, BODY)
+    let text = a.text(field)
+    let c = a.cursor(field)
+    let (from, to) = c.range()
+    let focused = a.focus == field
+    let lines = l.lines.clone()
+    let stops = lines.map { x => stops_of(mut v, text, x.0, x.1, f) }
+    let style = v.style(ui.Style { radius: 4.0, bg: .Some(p.deep()), border_w: 1.0, border: .Some(if focused { p.accent } else { p.line }), hover_border: .Some(if focused { p.accent } else { p.dim }) })
+    v.stack(field, ui.Box { w: px(w), h: px(l.h), style }) { mut v =>
+        for i in 0..lines.len() {
+            let (first, last) = lines[i]
+            let y = EDIT_PAD + i.to_f32() * EDIT_LINE
+            if focused && from < to && from <= last && to >= first && !(from == last && i + 1 < lines.len() && lines[i + 1].0 == last) {
+                let x0 = x_at(stops[i], std.num.max(from, first))
+                // A selected line end shows as a bit of room after the line.
+                let x1 = x_at(stops[i], std.num.min(to, last)) + (if to > last { 5.0 } else { 0.0 })
+                draw_box(mut v, EDIT_PAD + x0, y, x1 - x0, EDIT_LINE, mix(p.bg, p.accent, 0.38), 0.0)
+            }
+            draw_text(mut v, text[first..last], ui.Rect { x: EDIT_PAD, y, w: w - EDIT_PAD, h: EDIT_LINE }, EDIT_SIZE, p.text, BODY, .Left)
+        }
+        if focused {
+            let i = line_with(lines, c.at)
+            draw_box(mut v, EDIT_PAD + x_at(stops[i], c.at) - 0.75, EDIT_PAD + i.to_f32() * EDIT_LINE + 1.0, 1.5, EDIT_LINE - 2.0, p.accent, 0.0)
+        }
+    }
+    let id = v.last_id()
+    let name = field.clone()
+    let pane_name = page.clone()
+    let held = dragged(a, "text:$field")
+    v.on_input_masked(ui.InputMask.pointer().with(.Key).with(.Text).with(.Focus).with(.Blur)) { move e =>
+        let row = std.num.min(std.f32.max((e.y - EDIT_PAD) / EDIT_LINE, 0.0).to_u64(), lines.len() - 1)
+        let still = Msg.Scroll { pane: pane_name.clone(), to: at }
+        let does = Does { still, field: name.clone() }
+        match e.kind {
+            .Down { button, clicks } => {
+                if !(button is .Left) { return .Pass }
+                let at = nearest(stops[row], e.x - EDIT_PAD)
+                let s: Stroke = if clicks == 2 { .Word(at) } else if clicks >= 3 {
+                    .Range { from: line_start(text, at), to: line_end(text, at) }
+                } else { .Place { at, extend: e.mods.shift, goal: .None } }
+                .Send(.All([does.still.clone(), .Grab(id), .Edit { field: name.clone(), stroke: s }, .Dragging(if clicks > 1 { .None } else { .Some(Drag { what: "text:$name" }) })]))
+            }
+            .Move => if held { does.it(.Place { at: nearest(stops[row], e.x - EDIT_PAD), extend: true, goal: .None }) } else { .Pass }
+            .Up { .. } => .Send(.Dragging(.None))
+            .Cancel => .Send(.Dragging(.None))
+            .Focus => .Send(.Focus { field: name.clone(), on: true })
+            .Blur => .Send(.All([does.still.clone(), .Focus { field: name.clone(), on: false }]))
+            .Text { text: new } => does.it(.Insert(new.clone()))
+            .Key { key, .. } => {
+                let i = line_with(lines, c.at)
+                let extend = e.mods.shift
+                let x = c.goal ?? x_at(stops[i], c.at)
+                if key is .Up && !e.mods.cmd {
+                    return does.it(if i == 0 { .Place { at: 0, extend, goal: .None } } else { .Place { at: in_line(stops[i - 1], lines, i - 1, x), extend, goal: .Some(x) } })
+                }
+                if key is .Down && !e.mods.cmd {
+                    return does.it(if i + 1 == lines.len() { .Place { at: text.len, extend, goal: .None } } else { .Place { at: in_line(stops[i + 1], lines, i + 1, x), extend, goal: .Some(x) } })
+                }
+                if e.mods.cmd && key is .Home | .Up { return does.it(.Place { at: 0, extend, goal: .None }) }
+                if e.mods.cmd && key is .End | .Down { return does.it(.Place { at: text.len, extend, goal: .None }) }
+                if !e.mods.cmd && !e.mods.ctrl {
+                    if key is .Enter { return does.it(.Insert("\n")) }
+                    if key is .Space { return does.it(.Insert(" ")) }
+                }
+                match ui.edit_key(key, e.mods) {
+                    .Move { unit, right, extend } => if unit is .Line {
+                        does.it(.Place { at: if right { in_line(stops[i], lines, i, 1.0e9) } else { lines[i].0 }, extend, goal: .None })
+                    } else { does.it(.Step { unit, right, extend }) }
+                    .Delete { unit, right } => if unit is .Line { does.it(.DeleteTo(if right { lines[i].1 } else { lines[i].0 })) } else { does.it(.Delete { unit, right }) }
+                    .SelectAll => does.it(.All)
+                    .Copy => does.it(.Copy)
+                    .Cut => does.it(.Cut)
+                    .Paste => .Send(.Paste(name.clone()))
+                    .Undo => does.it(.Undo)
+                    .Redo => does.it(.Redo)
+                    _ => .Pass
+                }
+            }
+            _ => .Pass
+        }
+    }
+    v.describe_label(label)
+}
+
+fn line_start(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+fn line_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i < s.len && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// The place closest to `x` that still shows in this line: the end of a line that was only broken
+/// for the lack of room is the start of the next one.
+fn in_line(stops: [(u64, f32)], lines: [(u64, u64)], i: u64, x: f32) -> u64 {
+    let n = if i + 1 < lines.len && lines[i + 1].0 == lines[i].1 && stops.len > 1 { stops.len - 1 } else { stops.len }
+    nearest(stops[0..n], x)
+}
+
+fn x_at(stops: [(u64, f32)], at: u64) -> f32 {
+    let x = 0.0f32
+    for s in stops { if s.0 <= at { x = s.1 } }
+    x
+}

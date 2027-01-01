@@ -1,0 +1,188 @@
+/// Everything kept on disk: your settings, templates, the queue and backups.
+namespace tlig
+
+@derive(Eq, Show, std.Json)
+pub struct Template { name: str, description: str, comment: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Saved {
+    mode: Mode = .FindReplace
+    rules: Vec<Rule> = [Rule { find: "", replace: "" }]
+    comments: bool = true
+    new_description: str = ""
+    new_comment: str = ""
+    add_description: str = ""
+    add_comment: str = ""
+    keep_chapters: bool = true
+    post_missing: bool = false
+    templates: Vec<Template> = []
+    /// The videos that are never changed.
+    protected: Vec<str> = []
+}
+
+/// Sets `into` to what the file says, if it says anything.
+fn take<T: std.Json>(doc: std.json.Doc, key: str, mut into: T) fails { Failure } {
+    let .Some(node) = doc.root().get(key) else { return }
+    let r = try std.json.decode_bytes<T>(node.raw_bytes())
+    if move r is .Ok(v) { into = v } else { fail Failure { message: "$key has a value that doesn't belong there" } }
+}
+
+/// Settings that are missing, as in files of older versions, get their defaults.
+pub fn Saved.parse(text: str) -> Saved fails { Failure } {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail Failure { message: "it isn't valid JSON" } }
+    if !doc.root().is_object() { fail Failure { message: "it doesn't hold settings" } }
+    let s = Saved {}
+    take(doc, "mode", mut s.mode)?
+    take(doc, "rules", mut s.rules)?
+    take(doc, "comments", mut s.comments)?
+    take(doc, "new_description", mut s.new_description)?
+    take(doc, "new_comment", mut s.new_comment)?
+    take(doc, "add_description", mut s.add_description)?
+    take(doc, "add_comment", mut s.add_comment)?
+    take(doc, "keep_chapters", mut s.keep_chapters)?
+    take(doc, "post_missing", mut s.post_missing)?
+    take(doc, "templates", mut s.templates)?
+    take(doc, "protected", mut s.protected)?
+    s
+}
+
+fn saved_path(dir: str) -> str { join(dir, "rules.json") }
+
+/// What a file holds, or nothing if there is none. One that can't be read is a failure.
+fn contents(path: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail Failure { message: "Could not read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail Failure { message: "$path is damaged: it isn't text" }
+    }
+}
+
+/// A damaged file is a failure, so that protected videos are never silently forgotten.
+pub fn Saved.load(dir: str) -> Saved needs { std.sys.Fs } fails { Failure } {
+    let path = saved_path(dir)
+    let .Some(text) = contents(path)? else { return Saved {} }
+    try { Saved.parse(text)? } catch { Failure { message } => fail Failure { message: "$path is damaged: $message" } }
+}
+
+fn save_text(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    try { write_private(path, text)? } catch { e => fail Failure.io("Could not save $path", e) }
+}
+
+pub fn Saved.save(s: Saved, dir: str) needs { std.sys.Fs } fails { Failure } { save_text(saved_path(dir), pretty(std.json.encode(s)))? }
+
+/// What the Edit page asks for.
+pub fn Saved.job(s: Saved) -> Job {
+    let (description, comment) = match s.mode {
+        .FindReplace => ("", "")
+        .ReplaceAll => (s.new_description.clone(), s.new_comment.clone())
+        .AddTop | .AddBottom => (s.add_description.clone(), s.add_comment.clone())
+    }
+    Job { mode: s.mode, rules: s.rules.clone(), comments_too: s.comments, description, comment, keep_chapters: s.keep_chapters, post_missing: s.post_missing }
+}
+
+// ---------------------------------------------------------------------------
+// The queue and backups
+// ---------------------------------------------------------------------------
+
+pub fn load_changes(path: str) -> Vec<Change> needs { std.sys.Fs } fails { Failure } {
+    let .Some(text) = contents(path)? else { return [] }
+    try { std.json.decode_bytes<Vec<Change>>(text)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "$path is damaged: it doesn't hold changes" }
+    }
+}
+
+pub fn save_changes(path: str, list: [Change]) needs { std.sys.Fs } fails { Failure } { save_text(path, pretty(std.json.encode(list.to_vec())))? }
+
+fn queue_path(dir: str) -> str { join(dir, "queue.json") }
+
+/// Changes that still wait, for example after the daily quota ran out. A damaged file is set
+/// aside, so that saving a new queue doesn't destroy it.
+pub fn load_queue(dir: str) -> Vec<Change> needs { std.sys.Fs } fails { Failure } {
+    try { load_changes(queue_path(dir))? } catch { Failure { message } => {
+        let moved = try std.sys.Fs.rename(queue_path(dir), join(dir, "queue.damaged"))
+        fail Failure { message: if moved is .Ok(_) { "$message. It was renamed to queue.damaged." } else { message } }
+    } }
+}
+
+pub fn save_queue(dir: str, queue: [Change]) needs { std.sys.Fs } fails { Failure } {
+    if !queue.is_empty() { return save_changes(queue_path(dir), queue)? }
+    try { discard(queue_path(dir))? } catch { e => fail Failure.io("Could not remove the empty queue", e) }
+}
+
+/// A file with the changes that one run wrote.
+@derive(Eq, Show)
+pub struct Backup {
+    path: str
+    /// In milliseconds since 1970.
+    time: u64
+    count: u64
+}
+
+pub fn Backup.new(dir: str, millis: u64) -> Backup { Backup { path: join(dir, "backup-$millis.json"), time: millis, count: 0 } }
+
+/// Every backup, newest first.
+pub fn backups(dir: str) -> Vec<Backup> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let found: Vec<Backup> = []
+    for e in entries {
+        let .Some(rest) = after(e.name, "backup-") else { continue }
+        if !rest.ends_with(".json") { continue }
+        let .Some(n) = parse_number(rest[0..rest.len - 5]) else { continue }
+        let path = join(dir, e.name)
+        // Older versions named backups in seconds.
+        let time = if n < 100_000_000_000 { n * 1000 } else { n }
+        let list = try load_changes(path)
+        found.push(Backup { path, time, count: if list is .Ok(l) { l.len() } else { 0 } })
+    }
+    found.sort_by { a, b => b.time.cmp(a.time) }
+    found
+}
+
+pub fn now_millis() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `YYYY-MM-DD HH:MM` in UTC.
+pub fn date_time(millis: u64) -> str {
+    let secs = millis / 1000
+    let d = std.time.civil_from_days((secs / 86400).to_i64())
+    "${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())} ${two(secs / 3600 % 24)}:${two(secs / 60 % 60)} UTC"
+}
+
+/// JSON with one value on a line, for people who open the file.
+pub fn pretty(json: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let b: [u8] = json
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        // Text is copied whole, because it can hold more than ASCII.
+        if c == '"' {
+            let end = i + 1
+            while end < b.len && b[end] != '"' { end += if b[end] == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, b.len)
+            out.push(json[i..end])
+            i = end
+            continue
+        }
+        let empty = i + 1 < b.len && (b[i + 1] == '}' || b[i + 1] == ']')
+        match c {
+            ':' => out.push(": ")
+            ',' => { out.push(",\n"); out.push("  ".repeat(depth)) }
+            '{' | '[' => {
+                out.push(json[i..i + 1])
+                depth += 1
+                if !empty { out.push("\n"); out.push("  ".repeat(depth)) }
+            }
+            '}' | ']' => {
+                depth -= 1
+                if i > 0 && b[i - 1] != '{' && b[i - 1] != '[' { out.push("\n"); out.push("  ".repeat(depth)) }
+                out.push(json[i..i + 1])
+            }
+            _ => out.push(json[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}

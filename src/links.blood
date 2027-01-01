@@ -1,0 +1,99 @@
+/// Checks which links still work.
+namespace tlig
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Health {
+    Broken
+    /// Sites often turn programs away, so this one needs a look in a browser.
+    Unsure
+    Fine
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    url: str
+    /// The videos that it is in, as id and title.
+    videos: Vec<(str, str)>
+    health: Health = .Unsure
+    detail: str = ""
+}
+
+fn judge(status: u64) -> Health { if status >= 200 && status < 400 { .Fine } else if status == 404 || status == 410 { .Broken } else { .Unsure } }
+
+/// A status with the name that people know it by.
+fn answer(status: u64) -> str {
+    let name = match status {
+        200 => " OK"
+        401 => " Unauthorized"
+        403 => " Forbidden"
+        404 => " Not Found"
+        405 => " Method Not Allowed"
+        410 => " Gone"
+        429 => " Too Many Requests"
+        500 => " Internal Server Error"
+        502 => " Bad Gateway"
+        503 => " Service Unavailable"
+        _ => ""
+    }
+    "HTTP $status$name"
+}
+
+/// Asks for a link. Some servers reject requests for the headers only, so anything but success is
+/// tried again the usual way.
+fn check_link(url: str) -> Probe needs { Web } {
+    let first = Web.probe(url, true)
+    if first is .Status(s) { if judge(s) is .Fine { return first } }
+    Web.probe(url, false)
+}
+
+/// Where the links are, each only once and in the order of the alphabet.
+pub fn find_links(videos: [Video]) -> Vec<Link> {
+    let found: std.OrderedMap<str, Vec<(str, str)>> = std.OrderedMap.new()
+    for v in videos {
+        for url in links(v.description) {
+            let list = found.get_cloned(url) ?? []
+            if !list.any({ x => x.0 == v.id }) { list.push((v.id.clone(), v.title.clone())) }
+            found.insert(url.clone(), list)
+        }
+    }
+    let out: Vec<Link> = []
+    for (url, list) in found.entries() { out.push(Link { url: url.clone(), videos: list.clone() }) }
+    out.sort_by { a, b => a.url.cmp(b.url) }
+    out
+}
+
+/// Checks eight links at a time and puts the broken ones first. Those that weren't checked before
+/// the user stopped are left out.
+pub fn check_all(list: Vec<Link>, desk: Desk) -> Vec<Link> needs { Web, std.tasks.Tasks } {
+    let state = std.sync.Shared.new_mutex<(u64, Vec<(u64, Probe)>)>((0, []))
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..8 { workers.push_linear(fork { check_some(list, state, desk) }) }
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let results = std.sync.Shared.with_mutex(state, { mut s => std.mem.take(mut s.1) })
+    std.sync.Shared.release_mutex(move state)
+    // When nothing answered, the problem is this computer's connection.
+    let online = results.any({ r => r.1 is .Status(_) })
+    let out: Vec<Link> = []
+    for (i, probe) in results {
+        let l = list[i].clone()
+        match probe {
+            .Status(s) => { l.health = judge(s); l.detail = answer(s) }
+            .NoSite => { l.health = if online { .Broken } else { .Unsure }; l.detail = "Site not found" }
+            .NoAnswer(why) => l.detail = why.clone()
+        }
+        out.push(l)
+    }
+    out.sort_by { a, b => if a.health == b.health { a.url.cmp(b.url) } else { a.health.cmp(b.health) } }
+    out
+}
+
+fn check_some(list: Vec<Link>, state: std.sync.Shared<std.sync.Mutex<(u64, Vec<(u64, Probe)>)>>, desk: Desk) needs { Web } {
+    while !desk.stopped() {
+        let i = std.sync.Shared.with_mutex(state, { mut s => { s.0 += 1; s.0 - 1 } })
+        if i >= list.len() { return }
+        let probe = check_link(list[i].url)
+        std.sync.Shared.with_mutex(state, { mut s => s.1.push((i, probe.clone())) })
+    }
+}

@@ -1,0 +1,244 @@
+namespace tlig
+
+/// A stand-in for the web: answers each request with the next reply and records what was asked.
+struct Book { replies: Vec<Reply>, asked: Vec<str>, probes: Map<str, Probe> = Map.new() }
+
+layer Web.Script(move book: std.sync.Shared<std.sync.Mutex<Book>>): Web {
+    fn send(r: Request) -> Reply fails { Failure } {
+        let reply = std.sync.Shared.with_mutex(book, { mut b =>
+            let verb = match r.verb { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE" }
+            b.asked.push("$verb ${r.url.replace(API, "")} ${r.token} ${r.body}")
+            b.replies.try_remove(0)
+        })
+        let .Some(x) = reply else { fail failure("Network error: nothing left to answer") }
+        x
+    }
+    fn probe(url: str, head: bool) -> Probe {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.asked.push("${if head { "HEAD" } else { "GET" }} $url")
+            b.probes.get_cloned_str(url) ?? .Status(if head { 405 } else { 200 })
+        })
+    }
+    fn browse(url: str) { std.sync.Shared.with_mutex(book, { mut b => b.asked.push("BROWSE $url") }) }
+}
+
+fn ok(body: str) -> Reply { Reply { status: 200, body: body.clone() } }
+
+fn book_of(replies: Vec<Reply>) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex(Book { replies: replies.clone(), asked: [] }) }
+fn asked_of(book: std.sync.Shared<std.sync.Mutex<Book>>) -> Vec<str> { std.sync.Shared.with_mutex(book, { mut b => b.asked.clone() }) }
+
+fn a_job(mode: Mode) -> Job {
+    Job { mode, rules: [Rule { find: "old", replace: "new" }], comments_too: true, comment: "new", post_missing: true }
+}
+
+fn a_video() -> Video { Video { id: "v1", title: "T" } }
+
+fn a_change(kind: Kind, id: str, before: str, after: str) -> Change {
+    Change { kind, id: id.clone(), video_id: "v1", title: "T", before: before.clone(), after: after.clone() }
+}
+
+fn a_comment(id: str, who: str, text: str) -> str {
+    "{\"snippet\": {\"topLevelComment\": {\"id\": \"$id\", \"snippet\": {\"authorChannelId\": {\"value\": \"$who\"}, \"textOriginal\": \"$text\"}}}}"
+}
+
+fn me() -> Client { Client { token: "t" } }
+
+test "a description update keeps the other fields" {
+    let book = book_of([ok("{\"items\": [{\"snippet\": {\"title\": \"T\", \"categoryId\": \"28\", \"tags\": [\"a\"], \"description\": \"old\"}}]}"), ok("{}")])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } { assert me().write("ME", a_change(.Description, "v1", "old", "new"))? is .None }
+    let asked = asked_of(book)
+    assert asked.len() == 2
+    assert asked[0] == "GET /videos?part=snippet&id=v1 t "
+    assert asked[1] == "PUT /videos?part=snippet t {\"id\":\"v1\",\"snippet\":{\"description\":\"new\",\"title\":\"T\",\"categoryId\":\"28\",\"tags\":[\"a\"]}}"
+}
+
+test "text edited since the preview is not overwritten or deleted" {
+    let kinds: [Kind; 2] = [.Comment, .DeleteComment]
+    for kind in kinds {
+        let book = book_of([ok("{\"items\": [{\"snippet\": {\"textOriginal\": \"old, then edited\"}}]}")])
+        provide { Web.Script(book.share()) } {
+            let r = try me().write("ME", a_change(kind, "c1", "old", "new"))
+            assert r == .Err(failure(STALE))
+        }
+        let asked = asked_of(book)
+        // Nothing was written.
+        assert asked.len() == 1 && asked[0].starts_with("GET /comments?")
+        std.sync.Shared.release_mutex(move book)
+    }
+}
+
+test "only your own comments change" {
+    let book = book_of([ok("{\"items\": [${a_comment("c1", "ME", "old")}], \"nextPageToken\": \"2\"}"), ok("{\"items\": [${a_comment("c2", "SOMEONE", "old")}]}")])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } {
+        let items = me().comment_changes("ME", a_video(), a_job(.FindReplace))?
+        assert items.len() == 1 && items[0].change.id == "c1" && items[0].selected
+    }
+    assert asked_of(book)[1].contains("&pageToken=2 ")
+}
+
+test "several comments start unticked" {
+    let book = book_of([ok("{\"items\": [${a_comment("c1", "ME", "a")}, ${a_comment("c2", "ME", "b")}]}")])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } {
+        let items = me().comment_changes("ME", a_video(), a_job(.ReplaceAll))?
+        assert items.len() == 2 && items.all({ i => !i.selected && !i.note.is_empty() })
+    }
+}
+
+test "a missing comment is posted once" {
+    let book = book_of([
+        ok("{\"items\": [${a_comment("c1", "OTHER", "hi")}]}"), ok("{\"items\": []}"),
+        ok("{\"snippet\": {\"topLevelComment\": {\"id\": \"c9\"}}}"), ok("{\"items\": [${a_comment("c9", "ME", "new")}]}"),
+    ])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } {
+        let c = me()
+        let items = c.comment_changes("ME", a_video(), a_job(.ReplaceAll))?
+        assert items[0].change.kind is .NewComment
+        assert c.write("ME", items[0].change)? == .Some("c9")
+        // Repeating it finds the comment instead of posting a second one.
+        assert c.write("ME", items[0].change)? == .Some("c9")
+    }
+    let asked = asked_of(book)
+    assert asked.len() == 4 && asked[2].starts_with("POST /commentThreads?part=snippet")
+}
+
+test "videos without comments and private ones are left alone" {
+    let book = book_of([Reply { status: 403, body: "{\"error\": {\"message\": \"off\", \"errors\": [{\"reason\": \"commentsDisabled\"}]}}" }])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } {
+        let c = me()
+        assert c.comment_changes("ME", a_video(), a_job(.ReplaceAll))?.is_empty()
+        assert c.comment_changes("ME", Video { private: true, ..a_video() }, a_job(.ReplaceAll))?.is_empty()
+    }
+}
+
+test "a repeated write is not sent twice" {
+    // YouTube dropped the line end at the end when it saved the text.
+    let book = book_of([ok("{\"items\": [{\"snippet\": {\"title\": \"T\", \"description\": \"new\"}}]}")])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } { let _ = me().write("ME", a_change(.Description, "v1", "old", "new\n"))? }
+    assert asked_of(book).len() == 1
+}
+
+test "every upload is loaded, fifty at a time" {
+    let ids: Vec<str> = ["{\"contentDetails\": {\"videoId\": \"v$i\"}}" for i in 0u64..51]
+    let one = "{\"items\": [{\"id\": \"v0\", \"snippet\": {\"title\": \"é\", \"publishedAt\": \"2026-01-02T03:04:05Z\"}, \"status\": {\"privacyStatus\": \"private\"}}]}"
+    let book = book_of([
+        ok("{\"items\": [{\"id\": \"ME\", \"contentDetails\": {\"relatedPlaylists\": {\"uploads\": \"UU\"}}}]}"),
+        ok("{\"items\": [${std.text.join(ids, ",")}]}"), ok(one), ok("{\"items\": []}"),
+    ])
+    defer std.sync.Shared.release_mutex(move book)
+    provide { Web.Script(book.share()) } {
+        assert me().videos()? == [Video { id: "v0", title: "é", date: "2026-01-02", private: true }]
+    }
+    assert asked_of(book).len() == 4
+}
+
+test "failures that should keep the queue" {
+    assert verdict("Network error: timeout") is .Stop
+    assert verdict("HTTP 403 quotaExceeded: x") is .Stop
+    assert verdict("HTTP 500 backendError: x") is .Later
+    assert verdict("HTTP 403 forbidden: x") is .Refused
+    assert verdict("Edited since the preview") is .Refused
+    assert (try json_of(Reply { status: 400, body: "{\"error\": \"invalid_grant\", \"error_description\": \"Bad\"}" })) == .Err(failure("HTTP 400 invalid_grant: Bad"))
+    assert (try json_of(Reply { status: 502, body: "<html>" })) == .Err(failure("HTTP 502 unknown: "))
+}
+
+test "the answer of the sign-in" {
+    let line = "GET /?state=s&code=4%2Fab HTTP/1.1"
+    assert callback(line, "s") == .Some(.Ok("4/ab"))
+    assert callback(line, "other") is .None
+    assert callback("GET /favicon.ico HTTP/1.1", "s") is .None
+    assert callback("GET /?state=s&error=access_denied HTTP/1.1", "s") == .Some(.Err("Google refused: access_denied"))
+}
+
+const SECRET: str = "{\"installed\": {\"client_id\": \"id\", \"client_secret\": \"s\", \"auth_uri\": \"https://accounts.google.com/o/oauth2/auth\", \"token_uri\": \"https://oauth2.googleapis.com/token\"}}"
+
+test "only a desktop secret of Google is taken" {
+    assert (try Secret.parse(SECRET)) is .Ok(_)
+    assert (try Secret.parse("{\"web\": {}}")) is .Err(_)
+    assert (try Secret.parse("{")) is .Err(_)
+    assert (try Secret.parse(SECRET.replace("oauth2.googleapis.com", "oauth2.googleapis.com.evil.example"))) is .Err(_)
+}
+
+/// Plays the browser: it waits for the page to open and then goes where Google would send it.
+fn play_browser(book: std.sync.Shared<std.sync.Mutex<Book>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let page = ""
+    while page.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(10))
+        for a in asked_of(book) { if after(a, "BROWSE ") is .Some(url) { page = url.clone() } }
+    }
+    let .Some((_, rest)) = cut(page, "redirect_uri=http%3A%2F%2F127.0.0.1%3A") else { return }
+    let .Some((port, _)) = cut(rest, "&") else { return }
+    let .Some((_, tail)) = cut(page, "&state=") else { return }
+    let .Some((state, _)) = cut(tail, "&") else { return }
+    for path in ["/favicon.ico", "/?state=$state&code=the%2Fcode"] {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost((parse_number(port) ?? 0).to_u16()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut got)? > 0 {}
+    }
+}
+
+test "signing in with a browser, and later without one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("tlig") { tmp =>
+            let vars = Vars {}
+            vars.map.insert("XDG_CONFIG_HOME", tmp.clone())
+            let desk = Desk.new(vars)
+            defer desk.release()
+            let book = book_of([ok("{\"access_token\": \"A1\", \"refresh_token\": \"R\"}"), ok("{\"access_token\": \"A2\"}"), Reply { status: 503, body: "" }])
+            defer std.sync.Shared.release_mutex(move book)
+            provide { Web.Script(book.share()) } {
+                assert (try Client.sign_in(desk)) is .Err(_)
+                std.sys.Fs.write(join(tmp, "s.json"), SECRET.into_bytes().into_vec())?
+                import_secret(vars, join(tmp, "s.json"))?
+                scope {
+                    let browser = fork { play_browser(book)? }
+                    let first = try Client.sign_in(desk)
+                    assert (std.tasks.Task.join(move browser)) is .Ok(_)
+                    if move first is .Ok(c) { assert c.token == "A1" } else { assert false }
+                }
+                assert read(token_path(vars.config())) == .Some("{\"refresh_token\":\"R\"}")
+                assert Client.sign_in(desk)?.token == "A2"
+                // Google is down: signing in again would not help.
+                assert (try Client.sign_in(desk)) is .Err(_)
+            }
+            let asked = asked_of(book)
+            assert asked[0].contains("code_challenge_method=S256")
+            assert asked[1].contains("code=the%2Fcode") && asked[1].contains("grant_type=authorization_code") && asked[1].contains("&code_verifier=")
+            assert asked[2].contains("refresh_token=R") && asked.len() == 4
+        }?
+    }
+}
+
+test "links are found once and the broken ones come first" {
+    let list = find_links([Video { id: "a", title: "A", description: "https://x.example/1 https://x.example/1 https://b.example" }, Video { id: "b", title: "B", description: "https://x.example/1" }])
+    assert list.len() == 2 && list[0].url == "https://b.example" && list[1].videos == [("a", "A"), ("b", "B")]
+    provide { std.tasks.PoolTasks } {
+        let desk = Desk.new(Vars {})
+        defer desk.release()
+        let book = book_of([])
+        defer std.sync.Shared.release_mutex(move book)
+        std.sync.Shared.with_mutex(book, { mut b => {
+            b.probes.insert("https://gone.example", .NoSite)
+            b.probes.insert("https://busy.example", .NoAnswer("timed out"))
+            b.probes.insert("https://old.example", .Status(404))
+        } })
+        let urls: Vec<Link> = [Link { url: "https://ok.example", videos: [] }, Link { url: "https://busy.example", videos: [] }, Link { url: "https://old.example", videos: [] }, Link { url: "https://gone.example", videos: [] }]
+        provide { Web.Script(book.share()) } {
+            let r = check_all(urls, desk)
+            assert r.map({ l => l.url.clone() }) == ["https://gone.example", "https://old.example", "https://busy.example", "https://ok.example"]
+            assert r[3].health is .Fine && r[2].detail == "timed out" && r[1].detail == "HTTP 404 Not Found"
+            // Without any answer at all, nothing says that the link is broken.
+            assert check_all([urls[3].clone()], desk)[0].health is .Unsure
+            desk.set_stop(true)
+            assert check_all(urls, desk).is_empty()
+        }
+        assert asked_of(book).any({ a => a == "HEAD https://ok.example" }) && asked_of(book).any({ a => a == "GET https://ok.example" })
+    }
+}
