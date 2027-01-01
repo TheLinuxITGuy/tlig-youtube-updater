@@ -72,7 +72,9 @@ secret JSON. The first time you load your videos, your browser opens to sign in.
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable **YouTube Data API v3**.
 2. On the OAuth consent screen, add your own account as a test user.
-3. Create an **OAuth client ID** of type **Desktop app** and download the JSON.
+3. [Create an OAuth client ID](https://console.cloud.google.com/auth/clients/create) of type
+   **Desktop app** and download the JSON from the window that appears right after. Google
+   shows the secret only once, so a file you download later doesn't have it.
 
    ![The Clients page in Google Cloud, listing OAuth client IDs of type Desktop](screenshots/google-oauth.png)
 
